@@ -13,13 +13,18 @@ import (
 )
 
 const pluginID = "quota-first-router"
-const pluginVersion = "0.2.1"
+const pluginVersion = "0.2.2"
+
+// Preview builds set this with -ldflags without changing the release version.
+var buildVersion = pluginVersion
+
 const defaultWarmupModel = "gpt-6-luna"
 
 type config struct {
-	PollInterval   time.Duration `yaml:"poll_interval" json:"-"`
-	MaxAge         time.Duration `yaml:"max_age" json:"-"`
-	RequestTimeout time.Duration `yaml:"request_timeout" json:"-"`
+	PollInterval        time.Duration `yaml:"poll_interval" json:"-"`
+	MaxAge              time.Duration `yaml:"max_age" json:"-"`
+	RequestTimeout      time.Duration `yaml:"request_timeout" json:"-"`
+	WeeklyResetPriority bool          `yaml:"weekly_reset_priority" json:"-"`
 	// Empty follows environment transport policy; set this to CPA requests.proxy-url
 	// when the host uses a global proxy (the lifecycle API does not expose it).
 	ProxyURL        string `yaml:"proxy_url" json:"-"`

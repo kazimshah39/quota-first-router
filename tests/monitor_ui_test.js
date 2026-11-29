@@ -60,7 +60,7 @@ async function main() {
   assert.equal(element('history-note').textContent,'');
   const now=Date.parse(snapshot.server_time), after=minutes=>new Date(now+minutes*60000).toISOString();
   const quota = {plan_type:'plus',five_hour:{utilization:20,resets_at:after(19)},seven_day:{utilization:62,resets_at:after(2*1440+4*60)},model_windows:{'gpt-example':[{utilization:100,resets_at:after(-1)}]}};
-  const populated = {...snapshot, total_accounts:4, fresh_accounts:3, history:{...snapshot.history, decisions:[{model:'gpt-example', at:snapshot.server_time, sequence:1, decision:{auth_id:'primary', candidates:[{auth_id:'primary', priority:20, reason:'ready'}]}}]}, accounts:[
+  const populated = {...snapshot, selection_policy:'near_weekly_reset_then_tier_then_five_hour_reset', total_accounts:4, fresh_accounts:3, history:{...snapshot.history, decisions:[{model:'gpt-example', at:snapshot.server_time, sequence:1, decision:{auth_id:'primary', reason:'near_weekly_reset', candidates:[{auth_id:'primary', priority:20, reason:'ready'}]}}]}, accounts:[
     {id:'primary', availability:'ready', next_refresh:after(2), quota:{...quota,read_at:after(-56/60),five_hour:{utilization:0,resets_at:after(300)}}, five_hour_idle:true},
     {id:'cached', five_hour_idle:true, availability:'stale', next_refresh:after(1), last_error:'quota_http_503', quota:{read_at:after(-6),five_hour:{utilization:0,resets_at:after(131)}}, warmup_status:'<unexpected status>'},
     {id:'monthly', availability:'ready', next_refresh:'0001-01-01T00:00:00Z', quota:{five_hour_absent:true,seven_day:{utilization:76}}},
@@ -78,6 +78,8 @@ async function main() {
   assert.doesNotMatch(list.textContent,/Long window/);
   assert.doesNotMatch(cards()[1].textContent,/5 hours/);
   assert.match(cards()[2].textContent,/Selected/);
+  assert.match(element('health').textContent,/Weekly reset priority on/);
+  assert.match(element('activity').textContent,/Weekly quota resets soon/);
   assert.doesNotMatch(cards()[2].textContent,/Quota usable|Last offered/);
   assert.match(list.textContent,/Timer not started/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');

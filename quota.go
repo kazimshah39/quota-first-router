@@ -47,6 +47,8 @@ type quotaSnapshot struct {
 	Provider string       `json:"provider"`
 	Weekly   quotaWindow  `json:"seven_day"`
 	FiveHour *quotaWindow `json:"five_hour,omitempty"`
+	// The legacy seven_day display slot can contain a non-weekly window.
+	weeklyPriorityWindow *quotaWindow
 	// Some Codex plans expose only a long/monthly window, not a five-hour limit.
 	FiveHourAbsent bool `json:"five_hour_absent,omitempty"`
 	// Kept separately from reset ranking: all blocking windows matter.
@@ -102,8 +104,11 @@ func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
 		if !valid {
 			return quotaSnapshot{}, errors.New("invalid_codex_window")
 		}
+		seconds, reported := numberValue(wraw, "limit_window_seconds", "limitWindowSeconds")
+		if reported && seconds == 604800 && s.weeklyPriorityWindow == nil {
+			s.weeklyPriorityWindow = &w
+		}
 		if kind == "five_hour" {
-			seconds, reported := numberValue(wraw, "limit_window_seconds", "limitWindowSeconds")
 			s.warmupFiveHourReported = s.FiveHour == nil && reported && seconds == 18000
 			_, s.warmupAbsoluteReset = numberValue(wraw, "reset_at", "resetAt")
 			s.FiveHour = &w

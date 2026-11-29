@@ -105,7 +105,7 @@ func TestPolicy(t *testing.T) {
 			if tt.change != nil {
 				tt.change(&r, s)
 			}
-			d := choose(r, s, testNow, 10*time.Minute)
+			d := choose(r, s, testNow, 10*time.Minute, false)
 			if d.AuthID != tt.want || d.Reason != tt.reason || len(d.Excluded) != tt.excluded {
 				t.Fatalf("%+v", d)
 			}

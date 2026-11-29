@@ -161,10 +161,10 @@ func registration() any {
 		Capabilities  map[string]bool    `json:"capabilities"`
 	}{
 		pluginabi.SchemaVersion,
-		pluginapi.Metadata{Name: pluginID, Version: pluginVersion, Author: "kazimshah39", GitHubRepository: "https://github.com/kazimshah39/quota-first-router",
+		pluginapi.Metadata{Name: pluginID, Version: buildVersion, Author: "kazimshah39", GitHubRepository: "https://github.com/kazimshah39/quota-first-router",
 			ConfigFields: []pluginapi.ConfigField{
-				// The main drawer only needs the routine control. Expert and setup
-				// keys still decode normally and can be edited in JSON or YAML.
+				// Expert and setup keys are edited in JSON or YAML.
+				{Name: "weekly_reset_priority", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Prefer usable Codex accounts whose weekly quota resets within 12 hours, even from a lower tier."},
 				{Name: "warmup_after_reset", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Start idle five-hour Codex windows with a small request. Default model: GPT-6 Luna. Uses a little quota."},
 			}},
 		map[string]bool{"scheduler": true, "scheduler_across_priorities": true, "management_api": true},

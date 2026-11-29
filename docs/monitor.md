@@ -27,6 +27,7 @@ Open **How it works** beside **Account quota** for a short guide with examples. 
 
 | Displayed reason | Meaning |
 | --- | --- |
+| Weekly quota resets soon (within 12 hours) | Weekly reset priority is on. This usable account has the earliest confirmed weekly reset within 12 hours, even if it is in a lower tier. For example, priority 10 can win with 8 hours left while priority 20 resets next week. If no account qualifies, the normal order applies. |
 | Earliest five-hour reset in highest usable tier | The chosen account has the earliest known five-hour reset among usable accounts in the highest usable tier. |
 | Usable quota; reset time unknown | A usable account was chosen without a known five-hour reset, after known resets in that tier. |
 | Unknown quota in highest usable tier; delegated to CPA | The plugin did not have enough current quota evidence in a higher tier to safely pick or descend. |

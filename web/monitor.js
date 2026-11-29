@@ -12,7 +12,7 @@
  const filterNames = {all:'All', available:'Available', exhausted:'Exhausted', free:'Free'};
  const activityLimit = 6;
  const systemTheme = matchMedia('(prefers-color-scheme: dark)');
- const reasons = {ready:'Quota usable',exhausted:'Quota exhausted',stale:'Quota observation is stale',unknown:'Quota unknown',disabled:'Account disabled',free_plan_excluded:'Free plan excluded',identity_changed:'Credential changed; waiting for quota',reset_pending_refresh:'Reset passed; waiting for fresh quota',earliest_five_hour_reset:'Earliest five-hour reset in highest usable tier',usable_unknown_reset:'Usable quota; reset time unknown',tier_quota_unknown_delegate:'Unknown quota in highest usable tier; delegated to CPA',no_usable_quota:'No observed usable quota',no_known_usable_quota:'No known usable quota',provider_not_exclusively_supported:'Not exclusively Codex; delegated to CPA'};
+ const reasons = {ready:'Quota usable',exhausted:'Quota exhausted',stale:'Quota observation is stale',unknown:'Quota unknown',disabled:'Account disabled',free_plan_excluded:'Free plan excluded',identity_changed:'Credential changed; waiting for quota',reset_pending_refresh:'Reset passed; waiting for fresh quota',earliest_five_hour_reset:'Earliest five-hour reset in highest usable tier',near_weekly_reset:'Weekly quota resets soon (within 12 hours)',usable_unknown_reset:'Usable quota; reset time unknown',tier_quota_unknown_delegate:'Unknown quota in highest usable tier; delegated to CPA',no_usable_quota:'No observed usable quota',no_known_usable_quota:'No known usable quota',provider_not_exclusively_supported:'Not exclusively Codex; delegated to CPA'};
  const reason = code => reasons[code] || code || 'Not offered / eligibility unknown';
  function node(tag, text, cls) {const n = document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n;}
  function empty(el,text){el.replaceChildren(node('p',text,'muted'));}
@@ -275,6 +275,7 @@
    starting: 'Checking quota…', no_accounts: '', degraded: 'Needs attention', failed: 'Quota checks failed',
   }[data.state] || '');
   if (data.warmup_error) health.textContent = [health.textContent, 'Warmup paused'].filter(Boolean).join(' · ');
+  if (data.selection_policy === 'near_weekly_reset_then_tier_then_five_hour_reset') health.textContent = [health.textContent, 'Weekly reset priority on'].filter(Boolean).join(' · ');
   health.className = data.state === 'failed' ? 'bad' : data.state === 'healthy' && !data.warmup_error ? 'good' : 'warning';
   health.hidden = !health.textContent;
   $('coverage').hidden = !(data.accounts_truncated || record?.truncated);

@@ -62,8 +62,10 @@
     <!-- Keep this guide and docs/monitor.md in sync with user-visible behavior. -->
     <section class="help-topic">
       <h3>How the router picks an account</h3>
-      <p>For Codex-only requests, the router checks higher-priority accounts first. Among usable accounts with the same priority, it prefers the one whose five-hour quota resets sooner. CPA still handles model access, cooldowns, and requests pinned to one account.</p>
-      <p class="help-example"><strong>Example:</strong> Two accounts at priority 20 reset in 20 minutes and 2 hours. The router picks the 20-minute one. A priority 10 account doesn’t jump ahead just because it resets sooner.</p>
+      <p>By default, for Codex-only requests, the router checks higher-priority accounts first. Among usable accounts with the same priority, it prefers the one whose five-hour quota resets sooner. CPA still handles model access, cooldowns, and requests pinned to one account.</p>
+      <p class="help-example"><strong>Example:</strong> Two accounts at priority 20 reset in 20 minutes and 2 hours. The router picks the 20-minute one. A priority 10 account doesn’t jump ahead just because its five-hour quota resets sooner.</p>
+      <p>Turn on <strong>Weekly reset priority</strong> in the plugin settings to use weekly quota that expires in the next 12 hours. It can choose a usable lower-tier account. If none qualifies, the normal order applies. It does not add quota or move requests already running.</p>
+      <p class="help-example"><strong>Example:</strong> With the switch on, a priority 10 account whose weekly quota resets in 8 hours can go before a priority 20 account that resets next week. If the priority 10 account runs out of five-hour quota, the router skips it.</p>
     </section>
     <section class="help-topic">
       <h3>Selected or CPA decided?</h3>

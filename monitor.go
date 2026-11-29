@@ -36,6 +36,7 @@ type monitorAccount struct {
 }
 type monitorSnapshot struct {
 	Version           string              `json:"version"`
+	SelectionPolicy   string              `json:"selection_policy"`
 	ServerTime        time.Time           `json:"server_time"`
 	Mode              string              `json:"mode"`
 	State             string              `json:"state"`
@@ -55,7 +56,7 @@ type monitorSnapshot struct {
 
 func (e *engine) monitor() monitorSnapshot {
 	now := e.now()
-	s := monitorSnapshot{Version: pluginVersion, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
+	s := monitorSnapshot{Version: buildVersion, SelectionPolicy: selectionPolicy(e.cfg.WeeklyResetPriority), ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
 	e.mu.RLock()
 	s.ListError = e.listErr
 	s.WarmupError = e.warmupError

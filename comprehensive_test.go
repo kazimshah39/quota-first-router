@@ -75,7 +75,7 @@ func TestPolicyPermutationAndTierProperties(t *testing.T) {
 			}
 		}
 		random.Shuffle(len(req.Candidates), func(i, j int) { req.Candidates[i], req.Candidates[j] = req.Candidates[j], req.Candidates[i] })
-		d := choose(req, states, testNow, time.Minute)
+		d := choose(req, states, testNow, time.Minute, false)
 		if d.AuthID != bestID {
 			t.Fatalf("trial %d got %+v want %s", trial, d, bestID)
 		}
@@ -147,6 +147,6 @@ func BenchmarkChoose(b *testing.B) {
 	s := map[string]accountState{"a": readyState(20, 20), "b": readyState(30, 20), "d": readyState(10, 20)}
 	b.ReportAllocs()
 	for b.Loop() {
-		choose(r, s, testNow, time.Minute)
+		choose(r, s, testNow, time.Minute, false)
 	}
 }

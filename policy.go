@@ -8,25 +8,36 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
+const weeklyPriorityHorizon = 12 * time.Hour
+
+func selectionPolicy(weeklyPriority bool) string {
+	if weeklyPriority {
+		return "near_weekly_reset_then_tier_then_five_hour_reset"
+	}
+	return "tier_then_five_hour_reset"
+}
+
 type candidateNote struct {
-	ID       string     `json:"auth_id"`
-	Priority int        `json:"priority"`
-	Reason   string     `json:"reason"`
-	Reset    *time.Time `json:"five_hour_reset,omitempty"`
+	ID          string     `json:"auth_id"`
+	Priority    int        `json:"priority"`
+	Reason      string     `json:"reason"`
+	Reset       *time.Time `json:"five_hour_reset,omitempty"`
+	WeeklyReset *time.Time `json:"weekly_reset,omitempty"`
 }
 
 type decision struct {
-	AuthID     string          `json:"auth_id,omitempty"`
-	Priority   int             `json:"priority"`
-	Reason     string          `json:"reason"`
-	Reset      *time.Time      `json:"five_hour_reset,omitempty"`
-	Excluded   []string        `json:"excluded,omitempty"`
-	Candidates []candidateNote `json:"candidates,omitempty"`
+	AuthID      string          `json:"auth_id,omitempty"`
+	Priority    int             `json:"priority"`
+	Reason      string          `json:"reason"`
+	Reset       *time.Time      `json:"five_hour_reset,omitempty"`
+	WeeklyReset *time.Time      `json:"weekly_reset,omitempty"`
+	Excluded    []string        `json:"excluded,omitempty"`
+	Candidates  []candidateNote `json:"candidates,omitempty"`
 }
 
-// choose never assumes unknown data means zero quota. Unknown or stale data in
-// the highest usable tier delegates to CPA, preserving that tier's precedence.
-func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge time.Duration) decision {
+// Only fresh, known-ready accounts can win the optional weekly override.
+// Otherwise unknown quota in the highest usable tier delegates to CPA as before.
+func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge time.Duration, weeklyPriority bool) decision {
 	d := decision{Reason: "provider_not_exclusively_supported"}
 	if !providerOnly(req, "codex") {
 		return d
@@ -42,6 +53,8 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 	var tier int
 	var best string
 	var bestReset *time.Time
+	var weeklyBest candidateNote
+	weeklyCutoff := now.Add(weeklyPriorityHorizon)
 	for _, c := range candidates {
 		if c.ID == "" {
 			continue
@@ -69,8 +82,17 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 			if s.FiveHour != nil {
 				n.Reset = s.FiveHour.ResetsAt
 			}
+			if n.Reason == "ready" && s.weeklyPriorityWindow != nil {
+				n.WeeklyReset = s.weeklyPriorityWindow.ResetsAt
+			}
 		}
 		d.Candidates = append(d.Candidates, n)
+		if weeklyPriority && n.WeeklyReset != nil && n.WeeklyReset.After(now) && !n.WeeklyReset.After(weeklyCutoff) {
+			if weeklyBest.WeeklyReset == nil || n.WeeklyReset.Before(*weeklyBest.WeeklyReset) ||
+				(n.WeeklyReset.Equal(*weeklyBest.WeeklyReset) && n.Priority == weeklyBest.Priority && earlierReset(n.Reset, weeklyBest.Reset)) {
+				weeklyBest = n
+			}
+		}
 		if n.Reason == "exhausted" || n.Reason == "free_plan_excluded" {
 			d.Excluded = append(d.Excluded, c.ID)
 			continue
@@ -86,10 +108,16 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 			unknown = true
 			continue
 		}
-		if best == "" || (n.Reset != nil && (bestReset == nil || n.Reset.Before(*bestReset))) {
+		if best == "" || earlierReset(n.Reset, bestReset) {
 			best = c.ID
 			bestReset = n.Reset
 		}
+	}
+	if weeklyBest.ID != "" {
+		d.AuthID, d.Priority = weeklyBest.ID, weeklyBest.Priority
+		d.Reset, d.WeeklyReset = weeklyBest.Reset, weeklyBest.WeeklyReset
+		d.Reason = "near_weekly_reset"
+		return d
 	}
 	d.Priority = tier
 	if !tierSet {
@@ -111,4 +139,8 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 		d.Reason = "usable_unknown_reset"
 	}
 	return d
+}
+
+func earlierReset(a, b *time.Time) bool {
+	return a != nil && (b == nil || a.Before(*b))
 }

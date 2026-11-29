@@ -198,7 +198,7 @@ def main():
                                    'reset_at': int(time.time()) + accounts[account][1] * 60},
                 'secondary_window': {'used_percent': 100 if account in weekly else 10,
                                      'limit_window_seconds': 604800,
-                                     'reset_after_seconds': 86400}}})
+                                     'reset_after_seconds': 28800 if account == 'd-backup' else 86400}}})
 
         def do_POST(self):
             nonlocal quota_error
@@ -356,11 +356,11 @@ plugins:
 
         generation = 0
 
-        def configure():
+        def configure(**settings):
             nonlocal generation
             generation += 1
             interval = '2m' if generation % 2 else '1m'
-            api(BASE + '/config', {'poll_interval': interval}, 'PATCH')
+            api(BASE + '/config', {'poll_interval': interval, **settings}, 'PATCH')
             wait(lambda: ready() and status()['poll_interval'] == interval + '0s', 'quota refresh')
 
         def chat(stream=False):
@@ -491,6 +491,18 @@ plugins:
             assert len(status()['last_decision']['candidates']) == 4, 'all tiers not offered'
             configure()
             assert json.loads(api(BASE+'/monitor'))['history']['epoch']!=epoch,'History epoch did not reset'
+            assert status()['selection_policy'] == 'tier_then_five_hour_reset'
+            configure(weekly_reset_priority=True)
+            assert message() == 'd-backup', 'near weekly reset did not outrank a higher tier'
+            assert status()['last_decision']['reason'] == 'near_weekly_reset'
+            assert status()['last_decision']['weekly_reset']
+            assert json.loads(api(BASE + '/monitor'))['selection_policy'] == 'near_weekly_reset_then_tier_then_five_hour_reset'
+            exhausted.add('d-backup')
+            configure()
+            assert message() == 'b-sooner', 'five-hour exhaustion did not fall back to the normal order'
+            exhausted.remove('d-backup')
+            configure(weekly_reset_priority=False)
+            assert message() == 'b-sooner', 'turning weekly reset priority off did not restore normal routing'
             # Explicit operator pinning wins over plugin ordering.
             verify = json.loads(api('/v8/management/credentials/verify', {'name': 'a-later.json', 'model': MODEL}))
             assert verify['verified'], verify
