@@ -58,46 +58,45 @@
     <form method="dialog"><button type="submit" autofocus>Close</button></form>
   </header>
   <div id="help-content" class="help-content">
-    <p class="help-intro">A quick guide to account picks, quota, and warmup.</p>
+    <p class="help-intro">See which account the router picked, why it picked it, and what quota is left.</p>
     <!-- Keep this guide and docs/monitor.md in sync with user-visible behavior. -->
     <section class="help-topic">
       <h3>How the router picks an account</h3>
-      <p>By default, for Codex-only requests, the router checks higher-priority accounts first. Among usable accounts with the same priority, it prefers the one whose five-hour quota resets sooner. CPA still handles model access, cooldowns, and requests pinned to one account.</p>
-      <p class="help-example"><strong>Example:</strong> Two accounts at priority 20 reset in 20 minutes and 2 hours. The router picks the 20-minute one. A priority 10 account doesn’t jump ahead just because its five-hour quota resets sooner.</p>
-      <p>Turn on <strong>Weekly reset priority</strong> in the plugin settings to use weekly quota that expires in the next 12 hours. It can choose a usable lower-tier account. If none qualifies, the normal order applies. It does not add quota or move requests already running.</p>
-      <p class="help-example"><strong>Example:</strong> With the switch on, a priority 10 account whose weekly quota resets in 8 hours can go before a priority 20 account that resets next week. If the priority 10 account runs out of five-hour quota, the router skips it.</p>
+      <p><strong>Weekly reset priority on:</strong> For new Codex-only selections, the router prefers the usable account whose weekly quota resets soonest within the next 12 hours. A lower tier can go first. If no account qualifies, the router uses the normal order.</p>
+      <p><strong>Normal order:</strong> Use the highest usable tier first. Within that tier, prefer the account whose five-hour quota resets soonest.</p>
+      <p class="help-example"><strong>Example:</strong> A is priority 20 and resets weekly next week. B is priority 10, has quota left in both windows, and resets weekly in 8 hours. With weekly reset priority on, B goes first. If B hits its five-hour limit, use A. With the switch off, A goes first from the start.</p>
+      <p>CPA still controls model access, cooldowns, and requests pinned to one account. The router does not move work that is already running.</p>
     </section>
     <section class="help-topic">
       <h3>Selected or CPA decided?</h3>
-      <p>Accounts are grouped from highest to lowest routing tier. Within each tier, the monitor follows the saved order from the Oh My CPA Routing page when available; otherwise it lists accounts alphabetically.</p>
-      <p><strong>Selected</strong> highlights the plugin’s latest pick for the model shown, without moving its card. <strong>CPA decided</strong> means the plugin left the choice to CPA, for example when a request isn’t Codex-only or quota readings are missing.</p>
-      <p class="help-example"><strong>Example:</strong> The router picks A, but CPA retries on B. Check <strong>Request Events</strong> to see which account actually served the request. <strong>Routing activity</strong> shows picks and polling issues, not final results.</p>
+      <p><strong>Selected</strong> marks the router’s pick for the model shown. <strong>CPA decided</strong> means the router left the choice to CPA. The cards stay in tier order even when a lower-tier account is picked.</p>
+      <p class="help-example"><strong>Example:</strong> <strong>Routing activity</strong> says “Weekly quota resets soon (within 12 hours)” for B. If CPA retries on A, <strong>Request Events</strong> shows which account actually served the request.</p>
     </section>
     <section class="help-topic">
-      <h3>Read the quota bars and filters</h3>
-      <p><strong>30% left</strong> means 30% of that allowance remains. A countdown shows the expected reset; a passed timer still needs a fresh check. <strong>Not reported</strong> doesn’t mean zero.</p>
+      <h3>Read quota and filters</h3>
+      <p>When an account has both a five-hour and a weekly limit, it needs room in both. <strong>Not reported</strong> does not mean zero. When a timer passes, the router waits for a fresh reading before treating that quota as restored.</p>
       <ul class="help-filters">
-        <li><strong>All</strong> includes old and unknown readings.</li>
-        <li><strong>Available</strong> shows accounts with usable readings, not a guarantee they can serve your model.</li>
-        <li><strong>Exhausted</strong> shows accounts with a known quota limit hit.</li>
-        <li><strong>Free</strong> shows accounts the provider confirms are Free. The plugin skips them for automatic Codex routing and warmup. CPA can still honor an explicit pin.</li>
+        <li><strong>All</strong> includes Free accounts and unknown readings.</li>
+        <li><strong>Available</strong> shows usable readings, not a guarantee that the account can run every model.</li>
+        <li><strong>Exhausted</strong> shows non-Free accounts that hit a quota limit.</li>
+        <li><strong>Free</strong> shows accounts skipped by automatic Codex routing and warmup.</li>
       </ul>
-      <p class="help-example"><strong>Example:</strong> Open <strong>Exhausted</strong> to see which non-Free accounts hit a limit. Search narrows the cards and counts without checking quota again.</p>
+      <p class="help-example"><strong>Example:</strong> An account with 60% weekly quota left and 0% five-hour quota left still shows as exhausted while that five-hour limit applies.</p>
     </section>
     <section class="help-topic">
       <h3>What warmup does</h3>
-      <p><strong>Timer not started</strong> means the five-hour window is idle. If warmup is on, the plugin can send one small request to an eligible account to start its timer, even if it was already idle. The default model is <strong>GPT-6 Luna</strong>.</p>
-      <p class="help-example"><strong>Example:</strong> Warmup sends a small request at 9:00. If it starts a window, later quota checks confirm a reset around 2:00. Warmup uses a little quota; it doesn’t add any.</p>
+      <p><strong>Timer not started</strong> means the five-hour window is idle. Optional warmup can send one small request to start it on an eligible account. Warmup uses a little quota; it doesn’t add quota or change the routing order.</p>
+      <p class="help-example"><strong>Example:</strong> If warmup starts a window at 9:00, later readings can confirm a reset around 2:00.</p>
     </section>
     <section class="help-topic">
-      <h3>Read the quota check times</h3>
-      <p>Under <strong>Account quota</strong>, <strong>Last read</strong> is the most recent successful quota check across the accounts shown by the monitor. <strong>Next attempt</strong> is the next scheduled check for any of those accounts. Accounts can be checked at different times. <strong>Refresh</strong> reloads saved readings; it doesn’t start a quota check.</p>
-      <p class="help-example"><strong>Example:</strong> If one account was checked 56 seconds ago and another a minute ago, <strong>Last read</strong> shows <strong>56s ago</strong>. A failed check is marked on the affected card.</p>
+      <h3>Read quota times</h3>
+      <p><strong>Last read</strong> is the most recent successful quota check across the monitored accounts. <strong>Next attempt</strong> is the next scheduled check for any of them. <strong>Refresh</strong> reloads saved readings without starting a quota check.</p>
+      <p class="help-example"><strong>Example:</strong> If one account was checked 56 seconds ago and another a minute ago, <strong>Last read</strong> shows <strong>56s ago</strong>.</p>
     </section>
     <section class="help-topic">
       <h3>Where to change settings</h3>
-      <p>The dashboard is read-only. Use <strong>Plugin management</strong> to turn the router or warmup on or off. Warmup is off by default for new setups.</p>
-      <p class="help-example"><strong>Example:</strong> Turn off warmup but leave the plugin enabled to keep routing without sending warmup requests.</p>
+      <p>This page is read-only. In <strong>Plugin management</strong>, open the Quota First Router settings. <strong>Weekly reset priority</strong> (<code>weekly_reset_priority</code>) is separate from warmup. Both are off by default for new setups.</p>
+      <p class="help-example"><strong>Example:</strong> If you want higher tiers to come first again, turn off <strong>Weekly reset priority</strong>. You don’t need to turn off the router or warmup.</p>
     </section>
   </div>
 </dialog>

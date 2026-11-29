@@ -42,6 +42,12 @@ async function main() {
   assert.equal(document.documentElement.dataset.theme,'light','follows browser preference');
   const submit=key=>{element('key').value=key;element('login').handlers.submit({preventDefault(){}});};
   const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const guide = fs.readFileSync(require('node:path').join(__dirname,'../web/monitor.html'),'utf8').match(/<dialog id="monitor-help"[\s\S]*?<\/dialog>/)?.[0];
+  assert.ok(guide, 'the guide is included in the dashboard');
+  assert.match(guide, /Weekly reset priority on:[\s\S]*?12 hours[\s\S]*?A lower tier can go first/);
+  assert.match(guide, /Normal order:[\s\S]*?highest usable tier[\s\S]*?five-hour quota resets soonest/);
+  assert.match(guide, /If B hits its five-hour limit, use A/);
+  assert.match(guide, /<code>weekly_reset_priority<\/code>\) is separate from warmup/);
   const help = element('monitor-help'), helpButton = element('open-help');
   element('help-content').scrollTop = 80;
   helpButton.click();
