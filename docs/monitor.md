@@ -41,7 +41,7 @@ Open **How it works** beside **Account quota** for a short guide with examples. 
 
 Polling incidents show sanitized codes such as `quota_http_503`; `credential_list_failed` means the host roster read failed, and `worker_failed` means the monitoring worker reported a failure. `Recovered` means a later quota/roster read succeeded. These codes do not report inference failures.
 
-**Timer not started** means fresh quota reads showed an idle five-hour window, not a countdown. When optional warmup is enabled, a refused or unknown warmup outcome is marked on the affected card. A new timer is confirmed only after two fresh quota reads show a stable reset; HTTP success alone does not confirm it. **Warmup paused** does not mean routing or quota polling stopped.
+**Timer not started** means fresh quota reads showed an idle five-hour window, not a countdown. When optional warmup is enabled, a refused request is marked on the card. After an uncertain result, the card shows that the plugin is checking the timer. An active timer without matching evidence is shown separately from confirmed warmup; a request that cannot be confirmed is labeled **Warmup not confirmed**. The worker can retry once after a 10-minute wait if two new readings still show an idle timer. A new timer is confirmed only after two fresh quota reads show a stable reset; HTTP success alone does not confirm it. **Warmup paused** does not mean routing or quota polling stopped.
 
 ## Refresh and history limits
 

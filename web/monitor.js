@@ -247,9 +247,8 @@
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
   if (a.last_error) account.append(node('p', 'Quota check failed: ' + a.last_error, 'account-notice bad'));
-  if (a.warmup_status === 'refused' || a.warmup_status === 'unknown') {
-   account.append(node('p', a.warmup_status === 'refused' ? 'Warmup request refused' : 'Warmup outcome unknown', 'account-notice warning'));
-  }
+  const warmupNotice = {refused: 'Warmup request refused', checking: 'Checking whether the five-hour window started', window_active: 'Five-hour window active · warmup not confirmed', not_confirmed: 'Warmup not confirmed'}[a.warmup_status];
+  if (warmupNotice) account.append(node('p', warmupNotice, a.warmup_status === 'refused' ? 'account-notice warning' : 'account-notice muted'));
   return account;
  }
  function render() {

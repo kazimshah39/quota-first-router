@@ -25,12 +25,14 @@ func warmupAccountKey(accountID string) string {
 }
 
 type warmupWindowState struct {
-	key        string
-	lastRead   time.Time
-	activeEnds time.Time
-	sampleRead time.Time
-	sampleEnds time.Time
-	idleSince  time.Time
+	key           string
+	lastRead      time.Time
+	activeEnds    time.Time
+	sampleRead    time.Time
+	sampleEnds    time.Time
+	idleSince     time.Time
+	idlePairStart time.Time
+	activeRead    time.Time
 }
 
 // observe returns a candidate only after two zero-use observations prove the
@@ -64,6 +66,7 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 		if w.activeEnds.IsZero() || !w.activeEnds.After(s.ReadAt) || !warmupClose(ends.Sub(w.activeEnds), warmupResetJitter) {
 			w.activeEnds = ends
 		}
+		w.activeRead = s.ReadAt
 		w.breakIdleEvidence()
 		return time.Time{}
 	}
@@ -79,13 +82,17 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 	}
 	looksIdle := warmupClose(remaining-warmupWindow, warmupIdleSlack) && drift > 0 && warmupClose(drift-elapsed, warmupResetJitter)
 	if !looksIdle {
-		w.idleSince = time.Time{}
+		w.idleSince, w.idlePairStart = time.Time{}, time.Time{}
 	}
 	if elapsed >= warmupMinSample {
-		if looksIdle && w.idleSince.IsZero() {
-			w.idleSince = w.sampleRead
+		if looksIdle {
+			w.idlePairStart = w.sampleRead
+			if w.idleSince.IsZero() {
+				w.idleSince = w.sampleRead
+			}
 		}
 		if !looksIdle && warmupClose(drift, warmupResetJitter) {
+			w.activeRead = s.ReadAt
 			// A window can be active even when its usage rounds to zero.
 			w.activeEnds = ends
 		}
@@ -105,7 +112,7 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 
 // A failed read breaks the two-sample idle proof, not the known active cycle.
 func (w *warmupWindowState) breakIdleEvidence() {
-	w.sampleRead, w.sampleEnds, w.idleSince = time.Time{}, time.Time{}, time.Time{}
+	w.sampleRead, w.sampleEnds, w.idleSince, w.idlePairStart = time.Time{}, time.Time{}, time.Time{}, time.Time{}
 }
 
 func warmupFresh(s quotaSnapshot, now time.Time, maxAge time.Duration) bool {

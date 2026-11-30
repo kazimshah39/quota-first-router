@@ -85,7 +85,7 @@
     </section>
     <section class="help-topic">
       <h3>What warmup does</h3>
-      <p><strong>Timer not started</strong> means the five-hour window is idle. Optional warmup can send one small request to start it on an eligible account. Warmup uses a little quota; it doesn’t add quota or change the routing order.</p>
+      <p><strong>Timer not started</strong> means the five-hour window is idle. Optional warmup can send one small request to start it on an eligible account. Warmup uses a little quota; it doesn’t add quota or change the routing order. If the result is unclear, quota checks look for an active timer. Only if two fresh readings after a 10-minute wait still show an idle timer can warmup try once more. An active timer stops the retry, even if warmup didn’t start it.</p>
       <p class="help-example"><strong>Example:</strong> If warmup starts a window at 9:00, later readings can confirm a reset around 2:00.</p>
     </section>
     <section class="help-topic">

@@ -22,6 +22,7 @@ type warmupCandidate struct {
 	id, index, stamp, key string
 	cycle                 time.Time
 	anchored              bool
+	retry                 bool
 }
 
 func openWarmupWorker(cfg config) (*warmupWorker, error) {
@@ -52,7 +53,20 @@ func (w *warmupWorker) run(ctx context.Context, e *engine) {
 		if ctx.Err() != nil || e.now().Before(w.next) {
 			continue
 		}
-		candidates := e.warmupCandidates()
+		retries, err := w.retryCandidates(e)
+		if err != nil {
+			e.pauseWarmup()
+			return
+		}
+		candidates := retries
+		for _, c := range e.warmupCandidates() {
+			// Keep an old/duplicate idle marker from replacing the outcome of a
+			// recorded retry. A confirmed later cycle can start a new attempt.
+			if r, ok := w.ledger.retries[c.key]; ok && (!c.anchored || c.cycle.Unix() <= r.Cycle+int64(warmupResetJitter/time.Second)) {
+				continue
+			}
+			candidates = append(candidates, c)
+		}
 		var sent bool
 		for _, c := range candidates {
 			if ctx.Err() != nil {
@@ -75,7 +89,7 @@ func (w *warmupWorker) run(ctx context.Context, e *engine) {
 
 func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate) (sent, usable bool) {
 	model := e.cfg.WarmupModel
-	if !e.warmupStillReady(c) {
+	if !w.stillReady(e, c, true) {
 		return false, true
 	}
 	check, cancel := context.WithTimeout(ctx, e.cfg.RequestTimeout)
@@ -92,27 +106,39 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 		e.deferWarmup(c, reason)
 		return true, true
 	}
-	if !e.warmupStillReady(c) {
+	if !w.stillReady(e, c, true) {
 		return false, true
 	}
-	claimed, err := w.ledger.claim(c.key, c.cycle, e.now(), c.anchored)
+	claimed := true
+	if c.retry {
+		err = w.ledger.closeRetry(c.key)
+	} else {
+		claimed, err = w.ledger.claim(c.key, c.cycle, e.now(), c.anchored)
+	}
 	if err != nil {
-		e.mu.Lock()
-		e.warmupError = "state_unavailable"
-		e.mu.Unlock()
-		e.setWarmupResult(c, "state_unavailable", false)
+		e.pauseWarmup()
 		return false, false
 	}
 	if !claimed {
 		e.setWarmupResult(c, "already_attempted", false)
 		return false, true
 	}
-	if ctx.Err() != nil || !e.warmupStillReady(c) {
+	if ctx.Err() != nil || !w.stillReady(e, c, false) {
 		return true, true
 	}
+	attemptedAt := e.now()
 	probe, cancel := context.WithTimeout(ctx, warmupProbeTimeout)
 	outcome := w.cpa.probe(probe, warmupPinnedAccount{c.id, c.index}, model)
 	cancel()
+	if !c.retry && outcome == "unknown" && ctx.Err() == nil {
+		if err := w.ledger.recordUncertain(c.key, c.cycle, attemptedAt); err != nil {
+			e.pauseWarmup()
+			return true, false
+		}
+	}
+	if outcome == "unknown" {
+		outcome = "checking"
+	}
 	e.setWarmupResult(c, outcome, true)
 	return true, true
 }
@@ -127,7 +153,7 @@ func (e *engine) warmupCandidates() []warmupCandidate {
 	now := e.now()
 	for id, s := range e.states {
 		if warmupAccountReady(s, now, e.cfg) {
-			result = append(result, warmupCandidate{id, s.Index, s.Stamp, s.Snapshot.warmupAccountKey, s.WarmupCycle, !s.WarmupWindow.activeEnds.IsZero()})
+			result = append(result, warmupCandidate{id: id, index: s.Index, stamp: s.Stamp, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, anchored: !s.WarmupWindow.activeEnds.IsZero()})
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -158,10 +184,12 @@ func (e *engine) deferWarmup(c warmupCandidate, status string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s, ok := e.states[c.id]
-	if !ok || s.Index != c.index || s.Stamp != c.stamp || !s.WarmupCycle.Equal(c.cycle) {
+	if !ok || s.Index != c.index || s.Stamp != c.stamp || (!c.retry && !s.WarmupCycle.Equal(c.cycle)) {
 		return
 	}
-	s.WarmupStatus = status
+	if !c.retry {
+		s.WarmupStatus = status
+	}
 	s.WarmupRetryAt = e.now().Add(time.Minute)
 	e.states[c.id] = s
 }
@@ -187,6 +215,7 @@ func (s *accountState) carryWarmupAcrossCredentialWrite(previous accountState) {
 	// The cache and reset detector still reset; keep only attribution for a
 	// completed/uncertain send. A fresh quota read must match this account key.
 	s.WarmupWindow.key = previous.WarmupWindow.key
+	s.WarmupWindow.activeRead = previous.WarmupWindow.activeRead
 	s.WarmupHandled = previous.WarmupHandled
 	s.WarmupSentAt = previous.WarmupSentAt
 	s.WarmupConfirmEnd = previous.WarmupConfirmEnd
@@ -217,7 +246,14 @@ func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg conf
 	if s.WarmupSentAt.IsZero() || s.WarmupStatus == "confirmed" || s.WarmupStatus == "refused" {
 		return
 	}
-	if now.Sub(s.WarmupSentAt) > warmupMaxLateness {
+	confirmFor := warmupMaxLateness
+	if s.WarmupStatus == "checking" {
+		confirmFor = warmupRetryExpires
+	}
+	if now.Sub(s.WarmupSentAt) > confirmFor {
+		if s.WarmupStatus == "checking" || s.WarmupStatus == "sent" {
+			s.WarmupStatus = "not_confirmed"
+		}
 		s.WarmupSentAt, s.WarmupConfirmEnd, s.WarmupConfirmRead = time.Time{}, time.Time{}, time.Time{}
 		return
 	}
@@ -227,6 +263,10 @@ func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg conf
 	}
 	end := *five.ResetsAt
 	if end.Before(s.WarmupSentAt.Add(warmupWindow-time.Minute)) || end.After(s.WarmupSentAt.Add(warmupWindow+time.Minute)) {
+		if s.WarmupWindow.activeRead.After(s.WarmupSentAt) {
+			s.WarmupStatus = "window_active"
+			s.WarmupSentAt, s.WarmupConfirmEnd, s.WarmupConfirmRead = time.Time{}, time.Time{}, time.Time{}
+		}
 		return
 	}
 	if !s.WarmupConfirmEnd.IsZero() && warmupClose(end.Sub(s.WarmupConfirmEnd), warmupResetJitter) {

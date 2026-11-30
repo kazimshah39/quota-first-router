@@ -50,7 +50,7 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	if len(candidates) != 2 || candidates[0].id != "a.json" {
 		t.Fatalf("unexpected candidates: %v", candidates)
 	}
-	if taken, usable := w.process(context.Background(), e, candidates[0]); !taken || !usable || sent.Load() != 1 || e.states["a.json"].WarmupStatus != "unknown" {
+	if taken, usable := w.process(context.Background(), e, candidates[0]); !taken || !usable || sent.Load() != 1 || e.states["a.json"].WarmupStatus != "checking" {
 		t.Fatal("did not record one uncertain request")
 	}
 	w.ledger.close()

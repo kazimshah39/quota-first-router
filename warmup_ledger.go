@@ -20,8 +20,9 @@ const warmupLedgerLock = "warmup-attempts.lock"
 var errWarmupLedger = errors.New("warmup_state_unavailable")
 
 type warmupLedger struct {
-	root *os.Root
-	lock *flock.Flock
+	root    *os.Root
+	lock    *flock.Flock
+	retries map[string]warmupRetryRecord
 }
 
 // State is provisioned explicitly, so deleting the journal cannot silently reset
@@ -51,7 +52,11 @@ func openWarmupLedger(dir string) (*warmupLedger, error) {
 		return fail()
 	}
 	l := &warmupLedger{root: root, lock: lock}
-	if _, err = l.read(); err != nil {
+	claims, err := l.read()
+	if err == nil {
+		l.retries, err = l.readRetries(claims)
+	}
+	if err != nil {
 		l.close()
 		return nil, errWarmupLedger
 	}
@@ -118,29 +123,33 @@ func (l *warmupLedger) claim(key string, cycle, now time.Time, anchored bool) (b
 		return false, errWarmupLedger
 	}
 	entries[key] = cycle.Unix()
-	raw, err := json.Marshal(entries)
-	if err != nil {
-		return false, errWarmupLedger
+	if err := l.write(warmupLedgerFile, entries); err != nil {
+		return false, err
 	}
-	// A stable temp name is safe under the lock. Remove only the name owned by
-	// this ledger; never follow it if it was replaced by a symlink.
-	const tmp = "warmup-attempts.tmp"
+	delete(l.retries, key) // An old retry record cannot apply to the new claim.
+	return true, nil
+}
+
+// A stable temp name is safe under the ledger's exclusive lock.
+func (l *warmupLedger) write(name string, entries any) error {
+	raw, err := json.Marshal(entries)
+	if err != nil || len(raw) > warmupStateBytes(name) {
+		return errWarmupLedger
+	}
+	tmp := name + ".tmp"
 	if err = l.root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, errWarmupLedger
+		return errWarmupLedger
 	}
 	f, err := l.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return false, errWarmupLedger
+		return errWarmupLedger
 	}
 	defer l.root.Remove(tmp)
 	_, writeErr := f.Write(raw)
 	syncErr := f.Sync()
 	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
-		return false, errWarmupLedger
+	if writeErr != nil || syncErr != nil || closeErr != nil || replaceWarmupLedger(l.root, tmp, name) != nil {
+		return errWarmupLedger
 	}
-	if replaceWarmupLedger(l.root, tmp, warmupLedgerFile) != nil {
-		return false, errWarmupLedger
-	}
-	return true, nil
+	return nil
 }
