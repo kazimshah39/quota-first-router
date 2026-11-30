@@ -1,5 +1,11 @@
 # Release status
 
+## v0.2.2 — published, six native targets and official store verified
+
+- [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.2.2) and [release notes](releases/0.2.2.md). The release adds optional weekly reset priority and updates the monitor help. The feature is off by default.
+- [Exact-source CI](https://github.com/kazimshah39/quota-first-router/actions/runs/46332970495) passed for source `17bc0fe`, including all six native targets. [Publication](https://github.com/kazimshah39/quota-first-router/actions/runs/46334331275) passed. All six public ZIPs and `checksums.txt` matched the verified CI assets byte for byte.
+- Disposable CPA 8.1.0 installed v0.2.2 from the official store, verified the default tier-first policy and updated help, and passed disable and reinstall. The installed Linux amd64 library matched the public package. Publication did not change the live preview or its settings.
+
 ## v0.2.1 — published, six native targets verified, deployed live
 
 - [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.2.1) and [release notes](releases/0.2.1.md). All six public ZIPs and `checksums.txt` matched the verified artifacts from [CI 46112384248](https://github.com/kazimshah39/quota-first-router/actions/runs/46112384248), source `04152c7`. [Publication run 46113256059](https://github.com/kazimshah39/quota-first-router/actions/runs/46113256059) passed.
