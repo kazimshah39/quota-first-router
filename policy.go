@@ -8,8 +8,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-const weeklyPriorityHorizon = 12 * time.Hour
-
 func selectionPolicy(weeklyPriority bool) string {
 	if weeklyPriority {
 		return "near_weekly_reset_then_tier_then_five_hour_reset"
@@ -37,7 +35,7 @@ type decision struct {
 
 // Only fresh, known-ready accounts can win the optional weekly override.
 // Otherwise unknown quota in the highest usable tier delegates to CPA as before.
-func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge time.Duration, weeklyPriority bool) decision {
+func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, maxAge, weeklyPriorityWindow time.Duration) decision {
 	d := decision{Reason: "provider_not_exclusively_supported"}
 	if !providerOnly(req, "codex") {
 		return d
@@ -54,7 +52,7 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 	var best string
 	var bestReset *time.Time
 	var weeklyBest candidateNote
-	weeklyCutoff := now.Add(weeklyPriorityHorizon)
+	weeklyCutoff := now.Add(weeklyPriorityWindow)
 	for _, c := range candidates {
 		if c.ID == "" {
 			continue
@@ -87,7 +85,7 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 			}
 		}
 		d.Candidates = append(d.Candidates, n)
-		if weeklyPriority && n.WeeklyReset != nil && n.WeeklyReset.After(now) && !n.WeeklyReset.After(weeklyCutoff) {
+		if weeklyPriorityWindow > 0 && n.WeeklyReset != nil && n.WeeklyReset.After(now) && !n.WeeklyReset.After(weeklyCutoff) {
 			if weeklyBest.WeeklyReset == nil || n.WeeklyReset.Before(*weeklyBest.WeeklyReset) ||
 				(n.WeeklyReset.Equal(*weeklyBest.WeeklyReset) && n.Priority == weeklyBest.Priority && earlierReset(n.Reset, weeklyBest.Reset)) {
 				weeklyBest = n

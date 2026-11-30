@@ -10,8 +10,9 @@ plugins:
       poll_interval: 1m
       max_age: 5m
       request_timeout: 10s
-      # Prefer usable accounts with a weekly reset in the next 12 hours.
+      # Prefer usable accounts within the configured weekly reset window.
       weekly_reset_priority: false
+      weekly_reset_priority_hours: 12  # Whole hours, 1–48; only used when enabled.
       # Optional. See docs/operations.md for private state provisioning.
       warmup_after_reset: false
       # warmup_model: gpt-6-luna  # Default; override only if needed.

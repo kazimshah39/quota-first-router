@@ -62,15 +62,15 @@
     <!-- Keep this guide and docs/monitor.md in sync with user-visible behavior. -->
     <section class="help-topic">
       <h3>How the router picks an account</h3>
-      <p><strong>Weekly reset priority on:</strong> For new Codex-only selections, the router prefers the usable account whose weekly quota resets soonest within the next 12 hours. A lower tier can go first. If no account qualifies, the router uses the normal order.</p>
+      <p><strong>Weekly reset priority on:</strong> For new Codex-only selections, the router prefers the usable account whose weekly quota resets soonest within your configured window (12 hours by default). A lower tier can go first. If no account qualifies, the router uses the normal order.</p>
       <p><strong>Normal order:</strong> Use the highest usable tier first. Within that tier, prefer the account whose five-hour quota resets soonest.</p>
-      <p class="help-example"><strong>Example:</strong> A is priority 20 and resets weekly next week. B is priority 10, has quota left in both windows, and resets weekly in 8 hours. With weekly reset priority on, B goes first. If B hits its five-hour limit, use A. With the switch off, A goes first from the start.</p>
+      <p class="help-example"><strong>Example:</strong> A is priority 20 and resets weekly next week. B is priority 10, has quota left in both windows, and resets weekly in 8 hours. With a 12-hour window, B goes first. With a 6-hour window, A goes first until B enters that window. If B hits its five-hour limit, use A.</p>
       <p>CPA still controls model access, cooldowns, and requests pinned to one account. The router does not move work that is already running.</p>
     </section>
     <section class="help-topic">
       <h3>Selected or CPA decided?</h3>
       <p><strong>Selected</strong> marks the router’s pick for the model shown. <strong>CPA decided</strong> means the router left the choice to CPA. The cards stay in tier order even when a lower-tier account is picked.</p>
-      <p class="help-example"><strong>Example:</strong> <strong>Routing activity</strong> says “Weekly quota resets soon (within 12 hours)” for B. If CPA retries on A, <strong>Request Events</strong> shows which account actually served the request.</p>
+      <p class="help-example"><strong>Example:</strong> <strong>Routing activity</strong> says “Weekly quota resets soon” for B. If CPA retries on A, <strong>Request Events</strong> shows which account actually served the request.</p>
     </section>
     <section class="help-topic">
       <h3>Read quota and filters</h3>
@@ -95,7 +95,7 @@
     </section>
     <section class="help-topic">
       <h3>Where to change settings</h3>
-      <p>This page is read-only. In <strong>Plugin management</strong>, open the Quota First Router settings. <strong>Weekly reset priority</strong> (<code>weekly_reset_priority</code>) is separate from warmup. Both are off by default for new setups.</p>
+      <p>This page is read-only. In <strong>Plugin management</strong>, open the Quota First Router settings. <strong>Weekly reset priority</strong> (<code>weekly_reset_priority</code>) is off by default and separate from warmup. Set <strong>Weekly reset priority hours</strong> (<code>weekly_reset_priority_hours</code>) to a whole number from 1 to 48. The monitor shows the window when the switch is on.</p>
       <p class="help-example"><strong>Example:</strong> If you want higher tiers to come first again, turn off <strong>Weekly reset priority</strong>. You don’t need to turn off the router or warmup.</p>
     </section>
   </div>

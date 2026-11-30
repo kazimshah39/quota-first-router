@@ -35,28 +35,29 @@ type monitorAccount struct {
 	FiveHourIdle          bool           `json:"five_hour_idle,omitempty"`
 }
 type monitorSnapshot struct {
-	Version           string              `json:"version"`
-	SelectionPolicy   string              `json:"selection_policy"`
-	ServerTime        time.Time           `json:"server_time"`
-	Mode              string              `json:"mode"`
-	State             string              `json:"state"`
-	MaxAgeSeconds     float64             `json:"max_age_seconds"`
-	PollInterval      string              `json:"poll_interval"`
-	ListError         string              `json:"list_error,omitempty"`
-	WorkerFailed      bool                `json:"worker_failed"`
-	WarmupError       string              `json:"warmup_error,omitempty"`
-	Accounts          []monitorAccount    `json:"accounts"`
-	TotalAccounts     int                 `json:"total_accounts"`
-	AccountsTruncated int                 `json:"accounts_truncated"`
-	FreshAccounts     int                 `json:"fresh_accounts"`
-	Picks             uint64              `json:"picks"`
-	Routed            uint64              `json:"routed"`
-	History           observationSnapshot `json:"history"`
+	Version                  string              `json:"version"`
+	SelectionPolicy          string              `json:"selection_policy"`
+	WeeklyResetPriorityHours weeklyPriorityHours `json:"weekly_reset_priority_hours"`
+	ServerTime               time.Time           `json:"server_time"`
+	Mode                     string              `json:"mode"`
+	State                    string              `json:"state"`
+	MaxAgeSeconds            float64             `json:"max_age_seconds"`
+	PollInterval             string              `json:"poll_interval"`
+	ListError                string              `json:"list_error,omitempty"`
+	WorkerFailed             bool                `json:"worker_failed"`
+	WarmupError              string              `json:"warmup_error,omitempty"`
+	Accounts                 []monitorAccount    `json:"accounts"`
+	TotalAccounts            int                 `json:"total_accounts"`
+	AccountsTruncated        int                 `json:"accounts_truncated"`
+	FreshAccounts            int                 `json:"fresh_accounts"`
+	Picks                    uint64              `json:"picks"`
+	Routed                   uint64              `json:"routed"`
+	History                  observationSnapshot `json:"history"`
 }
 
 func (e *engine) monitor() monitorSnapshot {
 	now := e.now()
-	s := monitorSnapshot{Version: buildVersion, SelectionPolicy: selectionPolicy(e.cfg.WeeklyResetPriority), ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
+	s := monitorSnapshot{Version: buildVersion, SelectionPolicy: selectionPolicy(e.cfg.WeeklyResetPriority), WeeklyResetPriorityHours: e.cfg.WeeklyResetPriorityHours, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
 	e.mu.RLock()
 	s.ListError = e.listErr
 	s.WarmupError = e.warmupError

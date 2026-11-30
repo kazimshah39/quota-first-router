@@ -18,7 +18,7 @@ Higher numeric priority means a higher tier. The plugin never changes priorities
 - Only requests exclusively routed to **Codex** are handled. Claude and mixed-provider requests use CPA's router unchanged.
 - CPA filters model eligibility, authentication, cooldowns, disabled accounts, attempted accounts, and explicit account pinning before offering candidates.
 - Fresh exhausted five-hour, weekly/monthly, or applicable model-specific windows exclude an account. All accounts exhausted means CPA's normal no-capacity error, not an upstream attempt with a known-empty account.
-- Optional **Weekly reset priority** (`weekly_reset_priority: true`): prefer a fresh, usable account with a confirmed weekly reset in the next 12 hours, even across tiers. For example, a priority-10 account resetting weekly in 8 hours beats a priority-20 account resetting next week. The earliest weekly deadline wins; ties use tier, then the five-hour reset, then credential ID. If none qualifies, the default order applies. Expired, monthly and model-only windows never trigger this rule.
+- Optional **Weekly reset priority** (`weekly_reset_priority: true`): prefer a fresh, usable account with a confirmed weekly reset within the configured window (12 hours by default), even across tiers. For example, a priority-10 account resetting weekly in 8 hours beats a priority-20 account resetting next week. The earliest weekly deadline wins; ties use tier, then the five-hour reset, then credential ID. If none qualifies, the default order applies. Expired, monthly and model-only windows never trigger this rule.
 - Within the highest usable tier: nearest future five-hour reset first; equal times use credential ID; known reset times precede unknown reset times with otherwise known available quota. Some Codex plans expose only a monthly window: when the quota response explicitly says `allowed: true`, those accounts remain usable but sort after accounts with a known five-hour reset in the same tier.
 - If any candidate's quota is unknown/stale in the highest usable tier, delegate to CPA rather than accidentally skip that tier. Exclusions for other fresh exhausted accounts still apply. Ranking is not guaranteed during this fallback.
 - After a reset timestamp passes, request a new observation; do not infer replenishment from a clock alone. Until refreshed, that snapshot is unknown (fail open to CPA).
@@ -85,7 +85,8 @@ Before upgrading an older shadow installation, disable it and remove its legacy 
 
 | Key | Default | Allowed / meaning |
 |---|---|---|
-| `weekly_reset_priority` | `false` | Prefer usable accounts with a weekly reset within 12 hours, across tiers. |
+| `weekly_reset_priority` | `false` | Prefer usable accounts with a weekly reset within the configured window, across tiers. |
+| `weekly_reset_priority_hours` | `12` | Whole hours from 1 to 48. Used only when weekly reset priority is on. |
 | `poll_interval` | `1m` | `1m`–`1h` |
 | `max_age` | `5m` | At least poll interval, at most `1h` |
 | `request_timeout` | `10s` | `1s`–`30s`, quota GET timeout |

@@ -13,18 +13,33 @@ import (
 )
 
 const pluginID = "quota-first-router"
-const pluginVersion = "0.2.2"
+const pluginVersion = "0.2.3"
 
 // Preview builds set this with -ldflags without changing the release version.
 var buildVersion = pluginVersion
 
 const defaultWarmupModel = "gpt-6-luna"
+const defaultWeeklyPriorityHours = 12
+
+var errWeeklyPriorityHours = errors.New("weekly_reset_priority_hours must be a whole number from 1 to 48")
+
+type weeklyPriorityHours int
+
+func (h *weeklyPriorityHours) UnmarshalYAML(n *yaml.Node) error {
+	var hours int
+	if n.Kind != yaml.ScalarNode || n.ShortTag() != "!!int" || n.Decode(&hours) != nil || hours < 1 || hours > 48 {
+		return errWeeklyPriorityHours
+	}
+	*h = weeklyPriorityHours(hours)
+	return nil
+}
 
 type config struct {
-	PollInterval        time.Duration `yaml:"poll_interval" json:"-"`
-	MaxAge              time.Duration `yaml:"max_age" json:"-"`
-	RequestTimeout      time.Duration `yaml:"request_timeout" json:"-"`
-	WeeklyResetPriority bool          `yaml:"weekly_reset_priority" json:"-"`
+	PollInterval             time.Duration       `yaml:"poll_interval" json:"-"`
+	MaxAge                   time.Duration       `yaml:"max_age" json:"-"`
+	RequestTimeout           time.Duration       `yaml:"request_timeout" json:"-"`
+	WeeklyResetPriority      bool                `yaml:"weekly_reset_priority" json:"-"`
+	WeeklyResetPriorityHours weeklyPriorityHours `yaml:"weekly_reset_priority_hours" json:"-"`
 	// Empty follows environment transport policy; set this to CPA requests.proxy-url
 	// when the host uses a global proxy (the lifecycle API does not expose it).
 	ProxyURL        string `yaml:"proxy_url" json:"-"`
@@ -38,9 +53,12 @@ func decodeConfig(raw []byte) (config, error) {
 	input := struct {
 		config     `yaml:",inline"`
 		LegacyMode string `yaml:"mode"`
-	}{config: config{PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel}}
+	}{config: config{PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel, WeeklyResetPriorityHours: defaultWeeklyPriorityHours}}
 	if len(raw) != 0 {
 		if err := yaml.Unmarshal(raw, &input); err != nil {
+			if errors.Is(err, errWeeklyPriorityHours) {
+				return config{}, err
+			}
 			return config{}, errors.New("invalid plugin configuration")
 		}
 	}
@@ -71,6 +89,13 @@ func decodeConfig(raw []byte) (config, error) {
 		return config{}, errors.New("warmup requires a private state directory, numeric loopback CPA URL and valid model")
 	}
 	return cfg, nil
+}
+
+func (c config) weeklyPriorityWindow() time.Duration {
+	if !c.WeeklyResetPriority {
+		return 0
+	}
+	return time.Duration(c.WeeklyResetPriorityHours) * time.Hour
 }
 
 func validWarmupEndpoint(raw string) bool {

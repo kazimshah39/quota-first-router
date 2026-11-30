@@ -47,7 +47,11 @@ func TestWeeklyResetPriority(t *testing.T) {
 			if tt.change != nil {
 				tt.change(s)
 			}
-			d := choose(fixtureRequest(), s, testNow, 5*time.Minute, !tt.off)
+			var window time.Duration
+			if !tt.off {
+				window = defaultWeeklyPriorityHours * time.Hour
+			}
+			d := choose(fixtureRequest(), s, testNow, 5*time.Minute, window)
 			if d.AuthID != tt.want || d.Reason != tt.reason || (d.WeeklyReset != nil) != (tt.reason == "near_weekly_reset") {
 				t.Fatalf("got %+v; want %q (%s)", d, tt.want, tt.reason)
 			}

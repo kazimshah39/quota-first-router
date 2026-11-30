@@ -293,7 +293,7 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		return pluginapi.SchedulerPickResponse{}
 	}
 	e.mu.RLock()
-	d := choose(req, e.states, e.now(), e.cfg.MaxAge, e.cfg.WeeklyResetPriority)
+	d := choose(req, e.states, e.now(), e.cfg.MaxAge, e.cfg.weeklyPriorityWindow())
 	e.mu.RUnlock()
 	e.mu.Lock()
 	e.last = d
@@ -315,8 +315,9 @@ func (e *engine) status() any {
 		accounts[id] = state
 	}
 	return struct {
-		Version string `json:"version"`
-		Policy  string `json:"selection_policy"`
+		Version                  string              `json:"version"`
+		Policy                   string              `json:"selection_policy"`
+		WeeklyResetPriorityHours weeklyPriorityHours `json:"weekly_reset_priority_hours"`
 		// Compatibility for existing diagnostic clients; not a configurable mode.
 		Mode         string                  `json:"mode"`
 		PollInterval string                  `json:"poll_interval"`
@@ -327,5 +328,5 @@ func (e *engine) status() any {
 		Picks        uint64                  `json:"picks"`
 		Routed       uint64                  `json:"routed"`
 		WorkerFailed bool                    `json:"worker_failed"`
-	}{buildVersion, selectionPolicy(e.cfg.WeeklyResetPriority), "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
+	}{buildVersion, selectionPolicy(e.cfg.WeeklyResetPriority), e.cfg.WeeklyResetPriorityHours, "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
 }

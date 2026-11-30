@@ -164,7 +164,8 @@ func registration() any {
 		pluginapi.Metadata{Name: pluginID, Version: buildVersion, Author: "kazimshah39", GitHubRepository: "https://github.com/kazimshah39/quota-first-router",
 			ConfigFields: []pluginapi.ConfigField{
 				// Expert and setup keys are edited in JSON or YAML.
-				{Name: "weekly_reset_priority", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Prefer usable Codex accounts whose weekly quota resets within 12 hours, even from a lower tier."},
+				{Name: "weekly_reset_priority", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Prefer usable Codex accounts whose weekly quota resets soon, even from a lower tier."},
+				{Name: "weekly_reset_priority_hours", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultWeeklyPriorityHours, Description: "Start prioritizing this many hours before the weekly reset (1–48). Only used when Weekly reset priority is on."},
 				{Name: "warmup_after_reset", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Start idle five-hour Codex windows with a small request. Default model: GPT-6 Luna. Uses a little quota."},
 			}},
 		map[string]bool{"scheduler": true, "scheduler_across_priorities": true, "management_api": true},

@@ -198,7 +198,7 @@ def main():
                                    'reset_at': int(time.time()) + accounts[account][1] * 60},
                 'secondary_window': {'used_percent': 100 if account in weekly else 10,
                                      'limit_window_seconds': 604800,
-                                     'reset_after_seconds': 28800 if account == 'd-backup' else 86400}}})
+                                     'reset_after_seconds': 28800 if account == 'd-backup' else 172800}}})
 
         def do_POST(self):
             nonlocal quota_error
@@ -492,11 +492,18 @@ plugins:
             configure()
             assert json.loads(api(BASE+'/monitor'))['history']['epoch']!=epoch,'History epoch did not reset'
             assert status()['selection_policy'] == 'tier_then_five_hour_reset'
+            assert status()['weekly_reset_priority_hours'] == 12
             configure(weekly_reset_priority=True)
             assert message() == 'd-backup', 'near weekly reset did not outrank a higher tier'
             assert status()['last_decision']['reason'] == 'near_weekly_reset'
             assert status()['last_decision']['weekly_reset']
             assert json.loads(api(BASE + '/monitor'))['selection_policy'] == 'near_weekly_reset_then_tier_then_five_hour_reset'
+            configure(weekly_reset_priority_hours=6)
+            assert status()['weekly_reset_priority_hours'] == 6
+            assert message() == 'b-sooner', 'eight-hour reset should not qualify at six hours'
+            configure(weekly_reset_priority_hours=24)
+            assert json.loads(api(BASE + '/monitor'))['weekly_reset_priority_hours'] == 24
+            assert message() == 'd-backup', 'eight-hour reset should qualify at 24 hours'
             exhausted.add('d-backup')
             configure()
             assert message() == 'b-sooner', 'five-hour exhaustion did not fall back to the normal order'

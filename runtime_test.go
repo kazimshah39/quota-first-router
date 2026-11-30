@@ -14,7 +14,7 @@ import (
 
 func TestReleaseDefaults(t *testing.T) {
 	cfg, err := decodeConfig(nil)
-	if err != nil || cfg.PollInterval != time.Minute || cfg.MaxAge != 5*time.Minute || cfg.RequestTimeout != 10*time.Second || cfg.WeeklyResetPriority {
+	if err != nil || cfg.PollInterval != time.Minute || cfg.MaxAge != 5*time.Minute || cfg.RequestTimeout != 10*time.Second || cfg.WeeklyResetPriority || cfg.WeeklyResetPriorityHours != 12 {
 		t.Fatalf("defaults: %+v %v", cfg, err)
 	}
 	if enabled, err := decodeConfig([]byte("weekly_reset_priority: true")); err != nil || !enabled.WeeklyResetPriority {
@@ -47,10 +47,13 @@ func TestRuntimeProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := public.Metadata.ConfigFields
-	if len(fields) != 2 || fields[0].Name != "weekly_reset_priority" || fields[1].Name != "warmup_after_reset" {
+	if len(fields) != 3 || fields[0].Name != "weekly_reset_priority" || fields[1].Name != "weekly_reset_priority_hours" || fields[2].Name != "warmup_after_reset" {
 		t.Fatalf("unexpected drawer fields: %+v", fields)
 	}
-	for _, field := range fields {
+	if fields[1].Type != pluginapi.ConfigFieldTypeInteger || fields[1].Default != float64(12) {
+		t.Fatalf("unexpected hours field: %+v", fields[1])
+	}
+	for _, field := range []pluginapi.ConfigField{fields[0], fields[2]} {
 		if field.Type != pluginapi.ConfigFieldTypeBoolean || field.Default != false {
 			t.Fatalf("unexpected drawer field: %+v", field)
 		}
