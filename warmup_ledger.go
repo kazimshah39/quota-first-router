@@ -106,7 +106,8 @@ func (l *warmupLedger) read() (map[string]int64, error) {
 
 // One record per provider account prevents replay across failures, restarts,
 // and duplicate credential files. Keep old records: an unanchored idle window
-// has no trustworthy new cycle ID, regardless of when it is rediscovered.
+// has no trustworthy new cycle ID on its own. A verified weekly recovery
+// can also supply a real provider boundary.
 func (l *warmupLedger) claim(key string, cycle, now time.Time, anchored bool) (bool, error) {
 	if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 32 || cycle.Unix() <= 0 || cycle.After(now) {
 		return false, errWarmupLedger

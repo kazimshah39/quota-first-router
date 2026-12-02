@@ -64,6 +64,31 @@ func TestWarmupLedgerExclusiveAndDurable(t *testing.T) {
 	}
 }
 
+func TestWarmupWeeklyRecoveryClaimSurvivesRestart(t *testing.T) {
+	dir := provisionWarmupState(t)
+	l, err := openWarmupLedger(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(2_000_000_000, 0)
+	key := warmupAccountKey("recovery")
+	if ok, err := l.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
+		t.Fatalf("original claim: %v %v", ok, err)
+	}
+	if ok, err := l.claim(key, now.Add(-time.Minute), now, true); !ok || err != nil {
+		t.Fatalf("weekly recovery claim: %v %v", ok, err)
+	}
+	l.close()
+	l, err = openWarmupLedger(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.close()
+	if ok, err := l.claim(key, now.Add(-time.Minute), now, true); ok || err != nil {
+		t.Fatalf("repeated recovery after reload: %v %v", ok, err)
+	}
+}
+
 func TestWarmupLedgerFailsClosed(t *testing.T) {
 	for _, name := range []string{"missing", "corrupt", "public", "symlink", "directory"} {
 		t.Run(name, func(t *testing.T) {

@@ -70,6 +70,73 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	}
 }
 
+func TestWarmupWeeklyRecoverySendsOnceEvenIfUncertain(t *testing.T) {
+	dir := provisionWarmupState(t)
+	var sent atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case warmupAuthFiles:
+			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
+		case warmupAuthFiles + "/models":
+			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
+		case warmupVerify:
+			sent.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer server.Close()
+	cfg := config{WarmupEnabled: true, WarmupEndpoint: server.URL, WarmupDirectory: dir, WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
+	boundary := time.Unix(2_000_000_000, 0)
+	now := boundary
+	e := newEngine(nil, nil, cfg)
+	e.now = func() time.Time { return now }
+	apply := func(offset time.Duration, used float64, reset time.Time) {
+		now = boundary.Add(offset)
+		q := warmupSnapshot(now, now.Add(warmupWindow), 0)
+		q.Weekly = quotaWindow{Utilization: &used, ResetsAt: &reset}
+		q.weeklyPriorityWindow = &q.Weekly
+		s := e.states["a.json"]
+		s.Index, s.Stamp, s.Snapshot = "a", "same", &q
+		s.observeWarmup(q, now, cfg)
+		e.states["a.json"] = s
+	}
+	w, err := openWarmupWorker(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.ledger.close()
+	defer w.cpa.client.CloseIdleConnections()
+	key := warmupAccountKey("synthetic-account")
+	if ok, err := w.ledger.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
+		t.Fatalf("seeding prior claim: %v %v", ok, err)
+	}
+	newReset := boundary.Add(7 * 24 * time.Hour)
+	apply(-time.Minute, 100, boundary)
+	apply(time.Minute, 0, newReset)
+	if len(e.warmupCandidates()) != 0 {
+		t.Fatal("queued warmup on first ready read")
+	}
+	apply(2*time.Minute, 0, newReset)
+	c := e.warmupCandidates()
+	if len(c) != 1 || !c[0].recovery {
+		t.Fatalf("missing confirmed recovery: %+v", c)
+	}
+	e.states["copy.json"] = e.states["a.json"]
+	if taken, _ := w.process(context.Background(), e, c[0]); taken || sent.Load() != 0 {
+		t.Fatal("sent with ambiguous credential")
+	}
+	delete(e.states, "copy.json")
+	if taken, usable := w.process(context.Background(), e, c[0]); !taken || !usable || sent.Load() != 1 || len(w.ledger.retries) != 0 {
+		t.Fatal("expected one warmup and no retry for the recovery")
+	}
+	apply(3*time.Minute, 0, newReset)
+	if len(e.warmupCandidates()) != 0 || e.warmupStillReady(c[0]) {
+		t.Fatal("queued another warmup for the same recovery")
+	}
+}
+
 func TestWarmupConfirmedFromStableResetEvenWhenPercentRoundsDown(t *testing.T) {
 	now := time.Unix(2_000_000_000, 0)
 	cfg := config{MaxAge: 5 * time.Minute, WarmupModel: "gpt-test"}

@@ -32,14 +32,16 @@ type accountState struct {
 	NextRefresh time.Time      `json:"next_refresh"`
 	Failures    int            `json:"consecutive_failures"`
 
-	WarmupWindow      warmupWindowState `json:"-"`
-	WarmupCycle       time.Time         `json:"-"`
-	WarmupHandled     time.Time         `json:"-"`
-	WarmupRetryAt     time.Time         `json:"-"`
-	WarmupSentAt      time.Time         `json:"-"`
-	WarmupConfirmEnd  time.Time         `json:"-"`
-	WarmupConfirmRead time.Time         `json:"-"`
-	WarmupStatus      string            `json:"-"`
+	WarmupWindow      warmupWindowState    `json:"-"`
+	WarmupWeekly      warmupWeeklyRecovery `json:"-"`
+	WarmupCycle       time.Time            `json:"-"`
+	WarmupRecovery    bool                 `json:"-"`
+	WarmupHandled     time.Time            `json:"-"`
+	WarmupRetryAt     time.Time            `json:"-"`
+	WarmupSentAt      time.Time            `json:"-"`
+	WarmupConfirmEnd  time.Time            `json:"-"`
+	WarmupConfirmRead time.Time            `json:"-"`
+	WarmupStatus      string               `json:"-"`
 }
 
 type engine struct {
@@ -169,6 +171,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		}
 		if err != nil {
 			state.WarmupWindow.breakIdleEvidence()
+			state.WarmupWeekly.readyRead = time.Time{}
 			state.WarmupCycle = time.Time{}
 			state.WarmupConfirmEnd, state.WarmupConfirmRead = time.Time{}, time.Time{}
 			state.Failures++

@@ -23,6 +23,7 @@ type warmupCandidate struct {
 	cycle                 time.Time
 	anchored              bool
 	retry                 bool
+	recovery              bool
 }
 
 func openWarmupWorker(cfg config) (*warmupWorker, error) {
@@ -130,7 +131,7 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	probe, cancel := context.WithTimeout(ctx, warmupProbeTimeout)
 	outcome := w.cpa.probe(probe, warmupPinnedAccount{c.id, c.index}, model)
 	cancel()
-	if !c.retry && outcome == "unknown" && ctx.Err() == nil {
+	if !c.retry && !c.recovery && outcome == "unknown" && ctx.Err() == nil {
 		if err := w.ledger.recordUncertain(c.key, c.cycle, attemptedAt); err != nil {
 			e.pauseWarmup()
 			return true, false
@@ -153,7 +154,7 @@ func (e *engine) warmupCandidates() []warmupCandidate {
 	now := e.now()
 	for id, s := range e.states {
 		if warmupAccountReady(s, now, e.cfg) {
-			result = append(result, warmupCandidate{id: id, index: s.Index, stamp: s.Stamp, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, anchored: !s.WarmupWindow.activeEnds.IsZero()})
+			result = append(result, warmupCandidate{id: id, index: s.Index, stamp: s.Stamp, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, anchored: s.warmupCycleAnchored(), recovery: s.WarmupRecovery})
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -169,13 +170,29 @@ func (e *engine) warmupStillReady(c warmupCandidate) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	s, ok := e.states[c.id]
-	return ok && e.listErr == "" && e.warmupError == "" && s.Index == c.index && s.Stamp == c.stamp &&
-		warmupAccountReady(s, e.now(), e.cfg) && s.Snapshot.warmupAccountKey == c.key && s.WarmupCycle.Equal(c.cycle) && c.anchored == !s.WarmupWindow.activeEnds.IsZero()
+	now := e.now()
+	if !ok || e.listErr != "" || e.warmupError != "" || s.Index != c.index || s.Stamp != c.stamp ||
+		!warmupAccountReady(s, now, e.cfg) || s.Snapshot.warmupAccountKey != c.key || !s.WarmupCycle.Equal(c.cycle) ||
+		c.anchored != s.warmupCycleAnchored() || c.recovery != s.WarmupRecovery {
+		return false
+	}
+	if c.recovery {
+		for id, other := range e.states {
+			if id != c.id && other.Snapshot != nil && other.Snapshot.warmupAccountKey == c.key {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s accountState) warmupCycleAnchored() bool {
+	return !s.WarmupWindow.activeEnds.IsZero() || s.WarmupRecovery
 }
 
 func warmupAccountReady(s accountState, now time.Time, cfg config) bool {
 	return s.Snapshot != nil && s.LastError == "" && !s.WarmupCycle.IsZero() && !now.Before(s.WarmupCycle) &&
-		(s.WarmupWindow.activeEnds.IsZero() || now.Sub(s.WarmupCycle) <= warmupMaxLateness) &&
+		(!s.warmupCycleAnchored() || now.Sub(s.WarmupCycle) <= warmupMaxLateness) &&
 		(s.WarmupHandled.IsZero() || s.WarmupHandled.Before(s.WarmupCycle)) && !now.Before(s.WarmupRetryAt) &&
 		warmupQuotaReady(*s.Snapshot, cfg.WarmupModel, now, min(cfg.MaxAge, 2*time.Minute))
 }
@@ -216,6 +233,7 @@ func (s *accountState) carryWarmupAcrossCredentialWrite(previous accountState) {
 	// completed/uncertain send. A fresh quota read must match this account key.
 	s.WarmupWindow.key = previous.WarmupWindow.key
 	s.WarmupWindow.activeRead = previous.WarmupWindow.activeRead
+	s.WarmupWeekly.blockedUntil = previous.WarmupWeekly.blockedUntil
 	s.WarmupHandled = previous.WarmupHandled
 	s.WarmupSentAt = previous.WarmupSentAt
 	s.WarmupConfirmEnd = previous.WarmupConfirmEnd
@@ -227,8 +245,19 @@ func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg conf
 	if s.WarmupWindow.key != "" && s.WarmupWindow.key != snap.warmupAccountKey {
 		s.WarmupHandled, s.WarmupSentAt, s.WarmupConfirmEnd, s.WarmupConfirmRead, s.WarmupRetryAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		s.WarmupStatus = ""
+		s.WarmupWeekly = warmupWeeklyRecovery{}
 	}
-	s.WarmupCycle = s.WarmupWindow.observe(snap, now, min(cfg.MaxAge, 2*time.Minute))
+	maxAge := min(cfg.MaxAge, 2*time.Minute)
+	s.WarmupCycle = s.WarmupWindow.observe(snap, now, maxAge)
+	s.WarmupWeekly.observe(snap, now, maxAge, cfg.WarmupModel)
+	s.WarmupRecovery = false
+	if s.WarmupWeekly.waiting(now) && !s.WarmupWindow.activeRead.After(s.WarmupWeekly.blockedUntil) {
+		s.WarmupCycle = s.WarmupWeekly.cycle(s.WarmupWindow, now)
+		s.WarmupRecovery = !s.WarmupCycle.IsZero()
+	}
+	if s.WarmupStatus == "quota_blocked" && warmupQuotaReady(snap, cfg.WarmupModel, now, maxAge) {
+		s.WarmupStatus = ""
+	}
 	if snap.confirmedFree() {
 		s.WarmupCycle = time.Time{}
 		s.WarmupStatus = ""
