@@ -24,7 +24,9 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupVerify:
+		case warmupInFlight:
+			io.WriteString(w, `{"in_flight":0}`)
+		case "/probe":
 			n := calls.Add(1)
 			if n == 2 {
 				raw, err := os.ReadFile(filepath.Join(dir, warmupRetryFile))
@@ -42,7 +44,7 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 	start := time.Unix(2_000_000_000, 0)
 	now := start
 	newTestEngine := func() *engine {
-		e := newEngine(nil, nil, cfg)
+		e := newEngine(testWarmupHost("synthetic-account"), nil, cfg)
 		e.now = func() time.Time { return now }
 		return e
 	}
@@ -51,6 +53,7 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 		if err != nil {
 			t.Fatal(err)
 		}
+		w.probe.endpoint = host.URL + "/probe"
 		return w
 	}
 	closeWorker := func(w *warmupWorker) { w.ledger.close(); w.cpa.client.CloseIdleConnections() }
@@ -66,6 +69,7 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 	load(e, 0, start.Add(warmupWindow), 0)
 	s := e.states["a.json"]
 	s.WarmupCycle = start.Add(-time.Minute)
+	s.WarmupWindow.idlePairStart = start
 	e.states["a.json"] = s
 	if sent, ok := w.process(context.Background(), e, e.warmupCandidates()[0]); !sent || !ok || calls.Load() != 1 {
 		t.Fatal("first uncertain request not sent")

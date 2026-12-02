@@ -23,6 +23,7 @@ type warmupLedger struct {
 	root    *os.Root
 	lock    *flock.Flock
 	retries map[string]warmupRetryRecord
+	cycles  warmupCycles
 }
 
 // State is provisioned explicitly, so deleting the journal cannot silently reset
@@ -55,6 +56,9 @@ func openWarmupLedger(dir string) (*warmupLedger, error) {
 	claims, err := l.read()
 	if err == nil {
 		l.retries, err = l.readRetries(claims)
+	}
+	if err == nil {
+		l.cycles.records, err = l.readCycles()
 	}
 	if err != nil {
 		l.close()

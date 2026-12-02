@@ -388,23 +388,11 @@ func (f *httpQuotaFetcher) Fetch(ctx context.Context, c credential) (quotaSnapsh
 	if c.BaseURL != "" {
 		return quotaSnapshot{}, errors.New("custom_base_url_unsupported")
 	}
-	client := f.client
-	if c.ProxyURL != "" {
-		tr := f.client.Transport.(*http.Transport).Clone()
-		if c.ProxyURL == "direct" {
-			tr.Proxy = nil
-		} else {
-			u, err := url.Parse(c.ProxyURL)
-			if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
-				return quotaSnapshot{}, errors.New("invalid_proxy_url")
-			}
-			tr.Proxy = http.ProxyURL(u)
-		}
-		defer tr.CloseIdleConnections()
-		copyClient := *f.client
-		copyClient.Transport = tr
-		client = &copyClient
+	client, cleanup, err := codexClientForProxy(f.client, c.ProxyURL)
+	if err != nil {
+		return quotaSnapshot{}, err
 	}
+	defer cleanup()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.endpoint, nil)
 	if err != nil {
 		return quotaSnapshot{}, errors.New("quota_request_failed")
@@ -439,6 +427,27 @@ func (f *httpQuotaFetcher) Fetch(ctx context.Context, c credential) (quotaSnapsh
 	}
 	return s, nil
 }
+
+// Use the same outbound policy for quota GETs and independent warmup requests.
+func codexClientForProxy(base *http.Client, proxy string) (*http.Client, func(), error) {
+	if proxy == "" {
+		return base, func() {}, nil
+	}
+	tr := base.Transport.(*http.Transport).Clone()
+	if proxy == "direct" {
+		tr.Proxy = nil
+	} else {
+		u, err := url.Parse(proxy)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "socks5" && u.Scheme != "socks5h") {
+			return nil, nil, errors.New("invalid_proxy_url")
+		}
+		tr.Proxy = http.ProxyURL(u)
+	}
+	client := *base
+	client.Transport = tr
+	return &client, tr.CloseIdleConnections, nil
+}
+
 func retryAfter(raw string, now time.Time) time.Duration {
 	var delay time.Duration
 	if n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); err == nil {

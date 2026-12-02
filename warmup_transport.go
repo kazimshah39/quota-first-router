@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,7 +13,7 @@ import (
 
 const warmupKeyFile = "cpa-management.key"
 const warmupAuthFiles = "/v0/management/auth-files"
-const warmupVerify = "/v8/management/credentials/verify"
+const warmupInFlight = "/v8/management/observability/requests/in-flight"
 
 const warmupHTTPMax = 8 * 1024 * 1024
 
@@ -46,39 +45,26 @@ func newWarmupCPA(endpoint string, root *os.Root) (*warmupCPA, error) {
 	return &warmupCPA{endpoint: endpoint, key: key, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
-func (c *warmupCPA) call(ctx context.Context, path string, input, result any) (int, error) {
-	method := http.MethodGet
-	var body io.Reader
-	if input != nil {
-		raw, err := json.Marshal(input)
-		if err != nil {
-			return 0, errWarmupTransport
-		}
-		body = bytes.NewReader(raw)
-		method = http.MethodPost
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, body)
+func (c *warmupCPA) get(ctx context.Context, path string, result any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+path, nil)
 	if err != nil {
-		return 0, errWarmupTransport
+		return errWarmupTransport
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Accept", "application/json")
-	if input != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, errWarmupTransport
+		return errWarmupTransport
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return resp.StatusCode, errWarmupTransport
+		return errWarmupTransport
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, warmupHTTPMax+1))
 	if err != nil || len(raw) > warmupHTTPMax || json.Unmarshal(raw, result) != nil {
-		return 0, errWarmupTransport
+		return errWarmupTransport
 	}
-	return resp.StatusCode, nil
+	return nil
 }
 
 func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model string) (string, error) {
@@ -95,7 +81,7 @@ func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model s
 			Cooldowns   *[]json.RawMessage `json:"cooldowns"`
 		} `json:"files"`
 	}
-	if _, err := c.call(ctx, warmupAuthFiles, nil, &files); err != nil {
+	if err := c.get(ctx, warmupAuthFiles, &files); err != nil {
 		return "cpa_unavailable", err
 	}
 	var count int
@@ -116,7 +102,7 @@ func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model s
 			ID string `json:"id"`
 		} `json:"models"`
 	}
-	if _, err := c.call(ctx, warmupAuthFiles+"/models?"+url.Values{"name": {a.name}}.Encode(), nil, &supported); err != nil {
+	if err := c.get(ctx, warmupAuthFiles+"/models?"+url.Values{"name": {a.name}}.Encode(), &supported); err != nil {
 		return "cpa_unavailable", err
 	}
 	for _, registered := range supported.Models {
@@ -127,17 +113,14 @@ func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model s
 	return "model_unavailable", nil
 }
 
-func (c *warmupCPA) probe(ctx context.Context, a warmupPinnedAccount, model string) string {
+// Standalone CPA reports request counts, not credential-level activity.
+// Defer for any in-flight work rather than risk guessing which account it uses.
+func (c *warmupCPA) busy(ctx context.Context) (bool, error) {
 	var r struct {
-		Status   string `json:"status"`
-		Verified bool   `json:"verified"`
+		InFlight *int64 `json:"in_flight"`
 	}
-	status, err := c.call(ctx, warmupVerify, map[string]string{"name": a.name, "auth_index": a.index, "model": model}, &r)
-	if err == nil && r.Status == "ok" && r.Verified {
-		return "sent"
+	if err := c.get(ctx, warmupInFlight, &r); err != nil || r.InFlight == nil || *r.InFlight < 0 {
+		return true, errWarmupTransport
 	}
-	if status == 400 || status == 401 || status == 403 || status == 404 || status == 409 || status == 429 {
-		return "refused"
-	}
-	return "unknown"
+	return *r.InFlight != 0, nil
 }

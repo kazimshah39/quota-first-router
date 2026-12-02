@@ -38,7 +38,7 @@ type warmupWindowState struct {
 // observe returns a candidate only after two zero-use observations prove the
 // reset horizon is sliding. A known active boundary identifies a natural
 // reset. Without one, idleSince is a local marker, not a provider cycle ID;
-// the ledger must only allow that catch-up when no prior claim exists.
+// the worker must enforce persistent deduplication for any catch-up.
 // Window evidence never affects routing eligibility or ranking.
 func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.Duration) time.Time {
 	if s.warmupAccountKey == "" || s.warmupAccountKey != w.key {
@@ -54,7 +54,6 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 	w.lastRead = s.ReadAt
 	five := s.FiveHour
 	if !s.warmupFiveHourReported || !s.warmupAbsoluteReset || five == nil || five.Utilization == nil || five.ResetsAt == nil {
-		w.activeEnds = time.Time{}
 		w.breakIdleEvidence()
 		return time.Time{}
 	}
@@ -104,7 +103,7 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 	if w.activeEnds.IsZero() {
 		return w.idleSince
 	}
-	if s.ReadAt.Before(w.activeEnds.Add(warmupResetGrace)) || now.Sub(w.activeEnds) > warmupMaxLateness {
+	if w.idlePairStart.Before(w.activeEnds.Add(warmupResetGrace)) {
 		return time.Time{}
 	}
 	return w.activeEnds

@@ -110,7 +110,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cpa', required=True)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature'], help='Test warmup transport feasibility only')
+    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure'], help='Test warmup transport feasibility only')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
     args = parser.parse_args()
     if os.environ.get('QFR_ISOLATED') != '1':
@@ -143,8 +143,9 @@ def main():
     probe_started = threading.Event()
     probe_release = threading.Event()
     probe_disconnected = threading.Event()
-    warmup_e2e = args.warmup_probe in ('feature', 'idle-feature')
-    already_idle = args.warmup_probe == 'idle-feature'
+    warmup_e2e = args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
+    safe_failure = args.warmup_probe == 'safe-failure'
+    already_idle = args.warmup_probe in ('idle-feature', 'safe-failure')
     fixture_reset = None
     activated = {}
     free_plans = {'d-backup'} if warmup_e2e else set()
@@ -183,7 +184,8 @@ def main():
             if warmup_e2e:
                 now = int(time.time())
                 if fixture_reset is None:
-                    fixture_reset = now - 1 if already_idle else now + 12
+                    # Keep the first post-reset poll beyond the plugin's 30-second grace.
+                    fixture_reset = now - 1 if already_idle else now + 5
                 reset = activated.get(account, fixture_reset if now < fixture_reset else now + 18000)
                 used = 60 if now < fixture_reset else 1 if account in activated else 0
                 return self.send(200, {'plan_type': plan, 'credits': {'has_credits': False, 'unlimited': False, 'balance': '0'},
@@ -214,6 +216,13 @@ def main():
             request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
             messages.append(account)
             upstream_requests.append(request)
+            text = json.dumps(request.get('input'))
+            if safe_failure and '"ping"' in text:
+                assert request['max_output_tokens'] == 16 and request['store'] is False
+                assert self.headers.get('ChatGPT-Account-ID') == account
+                probe_started.set()
+                probe_release.wait(8)
+                return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
             if warmup_e2e:
                 activated[account] = int(time.time()) + 18000
             if 'QFR_CANCEL' in json.dumps(request.get('input')):
@@ -395,19 +404,36 @@ plugins:
                 for _ in range(8): view()
                 assert len(quota_calls) == calls and messages == [], 'monitor triggered upstream work'
                 try:
-                    wait(lambda: bool(messages), 'warmup through two idle reads', timeout=235)
+                    wait(lambda: bool(messages), 'warmup through two idle reads', timeout=255)
                 except AssertionError:
                     print('WARMUP FIXTURE', outcome(), 'paused:', view().get('warmup_error'), 'quota calls:', len(quota_calls), flush=True)
                     raise
                 assert messages == ['b-sooner'], (messages, outcome())
                 assert upstream_requests[0]['model'] == 'gpt-6-luna', 'warmup did not use its default model'
+                if safe_failure:
+                    list_path = '/v0/management/auth-files'
+                    row = lambda: next(a for a in json.loads(api(list_path))['files'] if a['name'] == 'b-sooner.json')
+                    before = row()
+                    try:
+                        assert probe_started.wait(2), 'probe not in flight'
+                        assert message() == 'b-sooner'
+                    finally:
+                        probe_release.set()
+                    wait(lambda: outcome().get('b-sooner.json') == 'refused', 'warmup refusal')
+                    after = row()
+                    for key in ('status', 'cooldowns', 'disabled', 'unavailable', 'priority'):
+                        assert before.get(key) == after.get(key), (key, before.get(key), after.get(key))
+                    assert message() == 'b-sooner'
+                    assert messages == ['b-sooner'] * 3, messages
+                    print('PASS warmup isolation: real pinned 429 did not alter CPA health or the concurrent and subsequent user requests', flush=True)
+                    return
                 sent = wait(lambda: outcome().get('b-sooner.json') in ('sent', 'confirmed'), 'warmup completed')
                 assert sent and all(outcome().get(f'{x}.json') == 'quota_blocked' for x in ['a-later','c-third']), outcome()
                 state = json.loads((warmup_state/'warmup-attempts.json').read_bytes())
                 assert len(state) == 1, state
                 claim = next(iter(state.values()))
                 assert ((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset), state
-                wait(lambda: outcome().get('b-sooner.json') == 'confirmed', 'two stable post-warmup observations', timeout=190)
+                wait(lambda: outcome().get('b-sooner.json') == 'confirmed', 'two stable post-warmup observations', timeout=220)
                 rows = {r['id']: r for r in view()['accounts']}
                 assert not rows['b-sooner.json'].get('five_hour_idle'), 'confirmed timer shown as idle'
                 free = rows['d-backup.json']

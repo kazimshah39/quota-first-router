@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,11 @@ import (
 	"time"
 )
 
+func testWarmupHost(account string) *fakeHost {
+	raw, _ := json.Marshal(credential{Type: "codex", AccountID: account, AccessToken: "fixture-token"})
+	return &fakeHost{raw: raw}
+}
+
 func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	dir := provisionWarmupState(t)
 	var sent atomic.Int32
@@ -23,7 +29,9 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]},{"name":"copy.json","auth_index":"copy","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupVerify:
+		case warmupInFlight:
+			io.WriteString(w, `{"in_flight":0}`)
+		case "/probe":
 			if raw, err := os.ReadFile(filepath.Join(dir, warmupLedgerFile)); err != nil || string(raw) == "{}" {
 				t.Error("request preceded durable claim")
 			}
@@ -36,12 +44,13 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	defer server.Close()
 	cfg := config{WarmupEnabled: true, WarmupEndpoint: server.URL, WarmupDirectory: dir, WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
 	now := time.Unix(2_000_000_000, 0)
-	e := newEngine(nil, nil, cfg)
+	e := newEngine(testWarmupHost("synthetic-account"), nil, cfg)
 	e.now = func() time.Time { return now }
 	snap := warmupSnapshot(now, now.Add(warmupWindow), 0)
 	for _, id := range []string{"a", "copy"} {
-		e.states[id+".json"] = accountState{Index: id, Stamp: "same", Snapshot: &snap, WarmupCycle: now.Add(-time.Minute)}
+		e.states[id+".json"] = accountState{Index: id, Stamp: "same", Snapshot: &snap, WarmupCycle: now.Add(-time.Minute), WarmupFirstReady: now.Add(-time.Minute), WarmupWindow: warmupWindowState{idlePairStart: now.Add(-time.Minute)}}
 	}
+	copyState := e.states["copy.json"]
 	w, err := openWarmupWorker(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -50,6 +59,11 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	if len(candidates) != 2 || candidates[0].id != "a.json" {
 		t.Fatalf("unexpected candidates: %v", candidates)
 	}
+	w.probe.endpoint = server.URL + "/probe"
+	if taken, _ := w.process(context.Background(), e, candidates[0]); taken || sent.Load() != 0 {
+		t.Fatal("ambiguous account should not be probed")
+	}
+	delete(e.states, "copy.json")
 	if taken, usable := w.process(context.Background(), e, candidates[0]); !taken || !usable || sent.Load() != 1 || e.states["a.json"].WarmupStatus != "checking" {
 		t.Fatal("did not record one uncertain request")
 	}
@@ -61,6 +75,9 @@ func TestWarmupWorkerClaimsBeforeSendAndSkipsUncertainReplay(t *testing.T) {
 	}
 	defer w.ledger.close()
 	defer w.cpa.client.CloseIdleConnections()
+	w.probe.endpoint = server.URL + "/probe"
+	delete(e.states, "a.json")
+	e.states["copy.json"] = copyState
 	if taken, usable := w.process(context.Background(), e, candidates[1]); taken || !usable || sent.Load() != 1 || e.states["copy.json"].WarmupStatus != "already_attempted" {
 		t.Fatal("replayed account after reload")
 	}
@@ -79,7 +96,9 @@ func TestWarmupWeeklyRecoverySendsOnceEvenIfUncertain(t *testing.T) {
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupVerify:
+		case warmupInFlight:
+			io.WriteString(w, `{"in_flight":0}`)
+		case "/probe":
 			sent.Add(1)
 			w.WriteHeader(http.StatusBadGateway)
 		default:
@@ -90,7 +109,7 @@ func TestWarmupWeeklyRecoverySendsOnceEvenIfUncertain(t *testing.T) {
 	cfg := config{WarmupEnabled: true, WarmupEndpoint: server.URL, WarmupDirectory: dir, WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
 	boundary := time.Unix(2_000_000_000, 0)
 	now := boundary
-	e := newEngine(nil, nil, cfg)
+	e := newEngine(testWarmupHost("synthetic-account"), nil, cfg)
 	e.now = func() time.Time { return now }
 	apply := func(offset time.Duration, used float64, reset time.Time) {
 		now = boundary.Add(offset)
@@ -108,6 +127,7 @@ func TestWarmupWeeklyRecoverySendsOnceEvenIfUncertain(t *testing.T) {
 	}
 	defer w.ledger.close()
 	defer w.cpa.client.CloseIdleConnections()
+	w.probe.endpoint = server.URL + "/probe"
 	key := warmupAccountKey("synthetic-account")
 	if ok, err := w.ledger.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
 		t.Fatalf("seeding prior claim: %v %v", ok, err)

@@ -14,6 +14,7 @@ const warmupProbeTimeout = 12 * time.Second
 type warmupWorker struct {
 	ledger *warmupLedger
 	cpa    *warmupCPA
+	probe  warmupProbe
 	wake   chan struct{}
 	next   time.Time
 }
@@ -36,12 +37,13 @@ func openWarmupWorker(cfg config) (*warmupWorker, error) {
 		ledger.close()
 		return nil, err
 	}
-	return &warmupWorker{ledger: ledger, cpa: cpa, wake: make(chan struct{}, 1)}, nil
+	return &warmupWorker{ledger: ledger, cpa: cpa, probe: newWarmupProbe(), wake: make(chan struct{}, 1)}, nil
 }
 
 func (w *warmupWorker) run(ctx context.Context, e *engine) {
 	defer w.ledger.close()
 	defer w.cpa.client.CloseIdleConnections()
+	defer w.probe.client.CloseIdleConnections()
 	ticker := time.NewTicker(warmupSendGap)
 	defer ticker.Stop()
 	for {
@@ -51,7 +53,14 @@ func (w *warmupWorker) run(ctx context.Context, e *engine) {
 		case <-w.wake:
 		case <-ticker.C:
 		}
-		if ctx.Err() != nil || e.now().Before(w.next) {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := w.saveCycles(e); err != nil {
+			e.pauseWarmup()
+			return
+		}
+		if e.now().Before(w.next) {
 			continue
 		}
 		retries, err := w.retryCandidates(e)
@@ -63,8 +72,11 @@ func (w *warmupWorker) run(ctx context.Context, e *engine) {
 		for _, c := range e.warmupCandidates() {
 			// Keep an old/duplicate idle marker from replacing the outcome of a
 			// recorded retry. A confirmed later cycle can start a new attempt.
-			if r, ok := w.ledger.retries[c.key]; ok && (!c.anchored || c.cycle.Unix() <= r.Cycle+int64(warmupResetJitter/time.Second)) {
-				continue
+			if r, ok := w.ledger.retries[c.key]; ok {
+				if c.anchored && c.cycle.Unix() <= r.Cycle+int64(warmupResetJitter/time.Second) ||
+					!c.anchored && (!r.Closed || e.now().Sub(r.AttemptedAt) < warmupCatchUpAge || w.ledger.cycleRecord(c.key).CatchUpUsed) {
+					continue
+				}
 			}
 			candidates = append(candidates, c)
 		}
@@ -93,8 +105,20 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	if !w.stillReady(e, c, true) {
 		return false, true
 	}
+	picks := e.picks.Load()
 	check, cancel := context.WithTimeout(ctx, e.cfg.RequestTimeout)
 	reason, err := w.cpa.eligible(check, warmupPinnedAccount{c.id, c.index}, model)
+	cred := credential{}
+	if err == nil && reason == "" {
+		var ok bool
+		if cred, ok = e.warmupCredential(c); !ok {
+			reason = "credential_unavailable"
+		} else if busy, checkErr := w.cpa.busy(check); checkErr != nil {
+			err = checkErr
+		} else if busy {
+			reason = "traffic_in_flight"
+		}
+	}
 	cancel()
 	if ctx.Err() != nil {
 		return false, true
@@ -107,31 +131,44 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 		e.deferWarmup(c, reason)
 		return true, true
 	}
+	if e.picks.Load() != picks {
+		e.deferWarmup(c, "traffic_in_flight")
+		return false, true
+	}
 	if !w.stillReady(e, c, true) {
 		return false, true
 	}
-	claimed := true
+	claimed, catchUp := true, false
 	if c.retry {
 		err = w.ledger.closeRetry(c.key)
 	} else {
-		claimed, err = w.ledger.claim(c.key, c.cycle, e.now(), c.anchored)
+		claimed, catchUp, err = w.ledger.claimAttempt(c, e.now())
 	}
 	if err != nil {
 		e.pauseWarmup()
 		return false, false
 	}
 	if !claimed {
-		e.setWarmupResult(c, "already_attempted", false)
+		if !c.anchored && !w.ledger.cycleRecord(c.key).CatchUpUsed {
+			// A recent legacy claim can age into the one-time catch-up.
+			e.deferWarmup(c, "already_attempted")
+		} else {
+			e.setWarmupResult(c, "already_attempted", false)
+		}
 		return false, true
 	}
-	if ctx.Err() != nil || !w.stillReady(e, c, false) {
+	if ctx.Err() != nil {
+		return true, true
+	}
+	if e.picks.Load() != picks || !w.stillReady(e, c, false) {
+		e.setWarmupResult(c, "warmup_skipped", false)
 		return true, true
 	}
 	attemptedAt := e.now()
 	probe, cancel := context.WithTimeout(ctx, warmupProbeTimeout)
-	outcome := w.cpa.probe(probe, warmupPinnedAccount{c.id, c.index}, model)
+	outcome := w.probe.send(probe, cred, model)
 	cancel()
-	if !c.retry && !c.recovery && outcome == "unknown" && ctx.Err() == nil {
+	if !c.retry && !c.recovery && !catchUp && outcome == "unknown" && ctx.Err() == nil {
 		if err := w.ledger.recordUncertain(c.key, c.cycle, attemptedAt); err != nil {
 			e.pauseWarmup()
 			return true, false
@@ -176,11 +213,9 @@ func (e *engine) warmupStillReady(c warmupCandidate) bool {
 		c.anchored != s.warmupCycleAnchored() || c.recovery != s.WarmupRecovery {
 		return false
 	}
-	if c.recovery {
-		for id, other := range e.states {
-			if id != c.id && other.Snapshot != nil && other.Snapshot.warmupAccountKey == c.key {
-				return false
-			}
+	for id, other := range e.states {
+		if id != c.id && other.Snapshot != nil && other.Snapshot.warmupAccountKey == c.key {
+			return false
 		}
 	}
 	return true
@@ -192,7 +227,8 @@ func (s accountState) warmupCycleAnchored() bool {
 
 func warmupAccountReady(s accountState, now time.Time, cfg config) bool {
 	return s.Snapshot != nil && s.LastError == "" && !s.WarmupCycle.IsZero() && !now.Before(s.WarmupCycle) &&
-		(!s.warmupCycleAnchored() || now.Sub(s.WarmupCycle) <= warmupMaxLateness) &&
+		(!s.WarmupRecovery || now.Sub(s.WarmupCycle) <= warmupMaxLateness) &&
+		!s.WarmupFirstReady.IsZero() && !s.WarmupWindow.idlePairStart.Before(s.WarmupFirstReady) &&
 		(s.WarmupHandled.IsZero() || s.WarmupHandled.Before(s.WarmupCycle)) && !now.Before(s.WarmupRetryAt) &&
 		warmupQuotaReady(*s.Snapshot, cfg.WarmupModel, now, min(cfg.MaxAge, 2*time.Minute))
 }
@@ -233,6 +269,7 @@ func (s *accountState) carryWarmupAcrossCredentialWrite(previous accountState) {
 	// completed/uncertain send. A fresh quota read must match this account key.
 	s.WarmupWindow.key = previous.WarmupWindow.key
 	s.WarmupWindow.activeRead = previous.WarmupWindow.activeRead
+	s.WarmupWindow.activeEnds = previous.WarmupWindow.activeEnds
 	s.WarmupWeekly.blockedUntil = previous.WarmupWeekly.blockedUntil
 	s.WarmupHandled = previous.WarmupHandled
 	s.WarmupSentAt = previous.WarmupSentAt
@@ -242,16 +279,29 @@ func (s *accountState) carryWarmupAcrossCredentialWrite(previous accountState) {
 }
 
 func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg config) {
+	s.observeWarmupWithLedger(snap, now, cfg, nil)
+}
+
+func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time, cfg config, ledger *warmupLedger) {
 	if s.WarmupWindow.key != "" && s.WarmupWindow.key != snap.warmupAccountKey {
 		s.WarmupHandled, s.WarmupSentAt, s.WarmupConfirmEnd, s.WarmupConfirmRead, s.WarmupRetryAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		s.WarmupStatus = ""
 		s.WarmupWeekly = warmupWeeklyRecovery{}
+		s.WarmupFirstReady = time.Time{}
+	}
+	if ledger != nil {
+		ledger.restoreCycle(s, snap)
 	}
 	maxAge := min(cfg.MaxAge, 2*time.Minute)
+	if !warmupQuotaReady(snap, cfg.WarmupModel, now, maxAge) {
+		s.WarmupFirstReady = time.Time{}
+	} else if s.WarmupFirstReady.IsZero() {
+		s.WarmupFirstReady = snap.ReadAt
+	}
 	s.WarmupCycle = s.WarmupWindow.observe(snap, now, maxAge)
 	s.WarmupWeekly.observe(snap, now, maxAge, cfg.WarmupModel)
 	s.WarmupRecovery = false
-	if s.WarmupWeekly.waiting(now) && !s.WarmupWindow.activeRead.After(s.WarmupWeekly.blockedUntil) {
+	if s.WarmupWindow.activeEnds.IsZero() && s.WarmupWeekly.waiting(now) && !s.WarmupWindow.activeRead.After(s.WarmupWeekly.blockedUntil) {
 		s.WarmupCycle = s.WarmupWeekly.cycle(s.WarmupWindow, now)
 		s.WarmupRecovery = !s.WarmupCycle.IsZero()
 	}
@@ -268,6 +318,8 @@ func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg conf
 			s.WarmupStatus = "billing_unverified"
 		} else if !warmupQuotaReady(snap, cfg.WarmupModel, now, min(cfg.MaxAge, 2*time.Minute)) {
 			s.WarmupStatus = "quota_blocked"
+		} else if s.WarmupFirstReady.IsZero() || s.WarmupWindow.idlePairStart.Before(s.WarmupFirstReady) {
+			s.WarmupStatus = "awaiting_idle"
 		} else {
 			s.WarmupStatus = "pending"
 		}
@@ -304,7 +356,8 @@ func (s *accountState) observeWarmup(snap quotaSnapshot, now time.Time, cfg conf
 		}
 		// A tiny probe can round to zero utilization. Two stable absolute
 		// observations after dispatch distinguish it from a sliding idle timer.
-		s.WarmupWindow.activeEnds = end
+		s.WarmupWindow.activeEnds, s.WarmupWindow.activeRead = end, snap.ReadAt
+		s.WarmupWindow.breakIdleEvidence()
 		s.WarmupStatus = "confirmed"
 	} else {
 		s.WarmupConfirmEnd, s.WarmupConfirmRead = end, snap.ReadAt

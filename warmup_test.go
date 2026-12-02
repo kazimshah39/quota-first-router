@@ -80,7 +80,7 @@ func TestWarmupUncertainReset(t *testing.T) {
 		use  []quotaSnapshot
 		now  time.Time
 	}{
-		{"read after eligibility window", []quotaSnapshot{active, idle, later}, boundary.Add(11 * time.Minute)},
+		{"stale after missed polling", []quotaSnapshot{active, idle, later}, boundary.Add(11 * time.Minute)},
 		{"stale", []quotaSnapshot{active, idle, later}, two.Add(5 * time.Minute)},
 		{"zero but fixed boundary", []quotaSnapshot{active, idle, warmupSnapshot(two, one.Add(warmupWindow), 0)}, two},
 		{"no absolute reset", []quotaSnapshot{active, idle, func() quotaSnapshot { s := later; s.warmupAbsoluteReset = false; return s }()}, two},

@@ -36,6 +36,7 @@ type accountState struct {
 	WarmupWeekly      warmupWeeklyRecovery `json:"-"`
 	WarmupCycle       time.Time            `json:"-"`
 	WarmupRecovery    bool                 `json:"-"`
+	WarmupFirstReady  time.Time            `json:"-"`
 	WarmupHandled     time.Time            `json:"-"`
 	WarmupRetryAt     time.Time            `json:"-"`
 	WarmupSentAt      time.Time            `json:"-"`
@@ -172,6 +173,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		if err != nil {
 			state.WarmupWindow.breakIdleEvidence()
 			state.WarmupWeekly.readyRead = time.Time{}
+			state.WarmupFirstReady = time.Time{}
 			state.WarmupCycle = time.Time{}
 			state.WarmupConfirmEnd, state.WarmupConfirmRead = time.Time{}, time.Time{}
 			state.Failures++
@@ -198,7 +200,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			state.Failures = 0
 			state.NextRefresh = nextRefresh(snap, now, e.cfg.PollInterval)
 			if e.warmup != nil {
-				state.observeWarmup(snap, now, e.cfg)
+				state.observeWarmupWithLedger(snap, now, e.cfg, e.warmup.ledger)
 			} else {
 				state.WarmupWindow.observe(snap, now, min(e.cfg.MaxAge, 2*time.Minute))
 			}

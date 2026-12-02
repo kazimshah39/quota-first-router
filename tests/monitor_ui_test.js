@@ -67,7 +67,7 @@ async function main() {
   const now=Date.parse(snapshot.server_time), after=minutes=>new Date(now+minutes*60000).toISOString();
   const quota = {plan_type:'plus',five_hour:{utilization:20,resets_at:after(19)},seven_day:{utilization:62,resets_at:after(2*1440+4*60)},model_windows:{'gpt-example':[{utilization:100,resets_at:after(-1)}]}};
   const populated = {...snapshot, selection_policy:'near_weekly_reset_then_tier_then_five_hour_reset', weekly_reset_priority_hours:24, total_accounts:4, fresh_accounts:3, history:{...snapshot.history, decisions:[{model:'gpt-example', at:snapshot.server_time, sequence:1, decision:{auth_id:'primary', reason:'near_weekly_reset', candidates:[{auth_id:'primary', priority:20, reason:'ready'}]}}]}, accounts:[
-    {id:'primary', availability:'ready', next_refresh:after(2), quota:{...quota,read_at:after(-56/60),five_hour:{utilization:0,resets_at:after(300)}}, five_hour_idle:true},
+    {id:'primary', availability:'ready', next_refresh:after(2), quota:{...quota,read_at:after(-56/60),five_hour:{utilization:0,resets_at:after(300)}}, five_hour_idle:true, warmup_status:'billing_unverified'},
     {id:'cached', five_hour_idle:true, availability:'stale', next_refresh:after(1), last_error:'quota_http_503', quota:{read_at:after(-6),five_hour:{utilization:0,resets_at:after(131)}}, warmup_status:'<unexpected status>'},
     {id:'monthly', availability:'ready', next_refresh:'0001-01-01T00:00:00Z', quota:{five_hour_absent:true,seven_day:{utilization:76}}},
     {id:'unread', availability:'unknown'},
@@ -89,6 +89,7 @@ async function main() {
   assert.doesNotMatch(element('activity').textContent,/within 12 hours/);
   assert.doesNotMatch(cards()[2].textContent,/Quota usable|Last offered/);
   assert.match(list.textContent,/Timer not started/);
+  assert.match(list.textContent,/Warmup skipped · paid credits cannot be ruled out/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');
   assert.match(list.textContent,/2h 11m left/);
   assert.match(list.textContent,/2d 4h left/);

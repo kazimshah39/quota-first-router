@@ -52,21 +52,8 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 				t.Error("wrong model target")
 			}
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupVerify:
-			requests.Add(1)
-			var body map[string]string
-			if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 3 || body["name"] != "test account.json" || body["auth_index"] != "abc" || body["model"] != "gpt-test" {
-				t.Error("wrong pinned payload")
-			}
-			switch mode.Load() {
-			case 1:
-				http.Redirect(w, r, "/other", 307)
-			case 2:
-				<-r.Context().Done()
-				close(disconnected)
-			default:
-				io.WriteString(w, `{"status":"ok","verified":true}`)
-			}
+		case warmupInFlight:
+			io.WriteString(w, `{"in_flight":1}`)
 		default:
 			t.Error("unexpected path", r.URL.Path)
 			w.WriteHeader(404)
@@ -95,17 +82,41 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 	if why, _ := c.eligible(ctx, warmupPinnedAccount{a.name, "bad"}, "gpt-test"); why != "credential_unavailable" {
 		t.Fatalf("wrong index result: %s", why)
 	}
-	if got := c.probe(ctx, a, "gpt-test"); got != "sent" {
+	if busy, err := c.busy(ctx); !busy || err != nil {
+		t.Fatalf("in-flight requests not detected: %v %v", busy, err)
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		var body map[string]any
+		if r.Method != "POST" || r.URL.Path != "/probe" || r.Header.Get("Authorization") != "Bearer test-oauth" || r.Header.Get("ChatGPT-Account-ID") != "test-account" || json.NewDecoder(r.Body).Decode(&body) != nil || body["model"] != "gpt-test" || body["store"] != false || body["max_output_tokens"] != float64(16) {
+			t.Error("wrong pinned request")
+		}
+		switch mode.Load() {
+		case 1:
+			http.Redirect(w, r, "/other", 307)
+		case 2:
+			<-r.Context().Done()
+			close(disconnected)
+		default:
+			io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
+		}
+	}))
+	defer upstream.Close()
+	p := newWarmupProbe()
+	defer p.client.CloseIdleConnections()
+	p.endpoint = upstream.URL + "/probe"
+	cred := credential{AccessToken: "test-oauth", AccountID: "test-account"}
+	if got := p.send(ctx, cred, "gpt-test"); got != "sent" {
 		t.Fatalf("probe result: %s", got)
 	}
 	mode.Store(1)
-	if got := c.probe(ctx, a, "gpt-test"); got != "unknown" {
+	if got := p.send(ctx, cred, "gpt-test"); got != "unknown" {
 		t.Fatalf("redirect result: %s", got)
 	}
 	mode.Store(2)
 	deadline, stop := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer stop()
-	if got := c.probe(deadline, a, "gpt-test"); got != "unknown" {
+	if got := p.send(deadline, cred, "gpt-test"); got != "unknown" {
 		t.Fatalf("timeout result: %s", got)
 	}
 	select {

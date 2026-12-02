@@ -247,7 +247,8 @@
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
   if (a.last_error) account.append(node('p', 'Quota check failed: ' + a.last_error, 'account-notice bad'));
-  const warmupNotice = {refused: 'Warmup request refused', checking: 'Checking whether the five-hour window started', window_active: 'Five-hour window active · warmup not confirmed', not_confirmed: 'Warmup not confirmed'}[a.warmup_status];
+  const idleReason = a.five_hour_idle && !stale ? {awaiting_idle: 'Warmup waiting for a fresh quota check', pending: 'Warmup queued', quota_blocked: 'Warmup waiting for quota', billing_unverified: 'Warmup skipped · paid credits cannot be ruled out', traffic_in_flight: 'Warmup waiting for normal requests to finish', already_attempted: 'Warmup already tried for this idle window', warmup_skipped: 'Warmup skipped · account or traffic changed', credential_unavailable: 'Warmup skipped · account unavailable', model_unavailable: 'Warmup skipped · model unavailable', cpa_unavailable: 'Warmup waiting for a router check'}[a.warmup_status] : '';
+  const warmupNotice = {refused: 'Warmup request refused', checking: 'Checking whether the five-hour window started', window_active: 'Five-hour window active · warmup not confirmed', not_confirmed: 'Warmup not confirmed'}[a.warmup_status] || idleReason;
   if (warmupNotice) account.append(node('p', warmupNotice, a.warmup_status === 'refused' ? 'account-notice warning' : 'account-notice muted'));
   return account;
  }

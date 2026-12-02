@@ -14,7 +14,7 @@ const warmupRetryDelay = 10 * time.Minute
 const warmupRetryExpires = 2 * warmupRetryDelay
 
 func warmupStateBytes(name string) int {
-	if name == warmupRetryFile {
+	if name == warmupRetryFile || name == warmupCyclesFile {
 		return 2 * warmupLedgerBytes
 	}
 	return warmupLedgerBytes
