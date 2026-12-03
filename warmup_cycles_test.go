@@ -133,7 +133,7 @@ func TestWarmupLegacyCatchUpIsDurableAndRequiresOldClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Unix(2_000_000_000, 0)
-	key := warmupAccountKey("legacy")
+	key := warmupMemberKey("legacy", "test-user")
 	if ok, err := l.claim(key, start, start, false); !ok || err != nil {
 		t.Fatalf("seed: %v %v", ok, err)
 	}

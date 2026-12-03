@@ -79,16 +79,18 @@ func (p warmupProbe) send(ctx context.Context, c credential, model string) strin
 	return "unknown"
 }
 
-func (e *engine) warmupCredential(c warmupCandidate) (credential, bool) {
+func (e *engine) warmupCredential(c warmupCandidate) (credential, string) {
 	raw, err := e.host.Get(c.index)
 	var cred credential
 	if err != nil || json.Unmarshal(raw, &cred) != nil || cred.Type != "codex" || cred.Disabled || cred.BaseURL != "" ||
-		strings.TrimSpace(cred.AccessToken) == "" || strings.TrimSpace(cred.AccountID) == "" || warmupAccountKey(strings.TrimSpace(cred.AccountID)) != c.key {
-		return credential{}, false
+		strings.TrimSpace(cred.AccessToken) == "" {
+		return credential{}, "credential_unavailable"
+	}
+	if cred.warmupMemberKey() != c.key {
+		return credential{}, warmupIdentityUnclear
 	}
 	if cred.ProxyURL == "" {
 		cred.ProxyURL = e.cfg.ProxyURL
 	}
-	cred.AccountID = strings.TrimSpace(cred.AccountID)
-	return cred, true
+	return cred, ""
 }

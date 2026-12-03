@@ -16,7 +16,7 @@ import (
 )
 
 func testWarmupHost(account string) *fakeHost {
-	raw, _ := json.Marshal(credential{Type: "codex", AccountID: account, AccessToken: "fixture-token"})
+	raw, _ := json.Marshal(credential{Type: "codex", AccountID: account, AccessToken: testMemberToken(account, "test-user", "fixture-token")})
 	return &fakeHost{raw: raw}
 }
 
@@ -128,7 +128,7 @@ func TestWarmupWeeklyRecoverySendsOnceEvenIfUncertain(t *testing.T) {
 	defer w.ledger.close()
 	defer w.cpa.client.CloseIdleConnections()
 	w.probe.endpoint = server.URL + "/probe"
-	key := warmupAccountKey("synthetic-account")
+	key := warmupMemberKey("synthetic-account", "test-user")
 	if ok, err := w.ledger.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
 		t.Fatalf("seeding prior claim: %v %v", ok, err)
 	}

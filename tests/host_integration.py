@@ -2,6 +2,7 @@
 Runs in a disposable network-isolated container; no personal credentials.
 """
 import argparse
+import base64
 import concurrent.futures
 import hashlib
 import http.server
@@ -146,6 +147,15 @@ def main():
     warmup_e2e = args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
     safe_failure = args.warmup_probe == 'safe-failure'
     already_idle = args.warmup_probe in ('idle-feature', 'safe-failure')
+    member_pair = args.warmup_probe == 'feature'
+    targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
+    workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
+    tokens = {a: 'synthetic-' + a for a in accounts}
+    if warmup_e2e:
+        tokens = {a: 'e30.' + base64.urlsafe_b64encode(json.dumps({'https://api.openai.com/auth': {
+            'chatgpt_account_id': workspace, 'chatgpt_user_id': a}}).encode()).decode().rstrip('=') + '.fixture'
+            for a, workspace in workspaces.items()}
+    token_accounts = {token: account for account, token in tokens.items()}
     fixture_reset = None
     activated = {}
     free_plans = {'d-backup'} if warmup_e2e else set()
@@ -166,7 +176,7 @@ def main():
                 pass  # Expected when the synthetic cancellation client disconnects.
 
         def account(self):
-            account = self.headers.get('Authorization', '').removeprefix('Bearer synthetic-')
+            account = token_accounts.get(self.headers.get('Authorization', '').removeprefix('Bearer '))
             if account not in accounts:
                 errors.append('unknown account')
             return account
@@ -188,11 +198,11 @@ def main():
                     fixture_reset = now - 1 if already_idle else now + 5
                 reset = activated.get(account, fixture_reset if now < fixture_reset else now + 18000)
                 used = 60 if now < fixture_reset else 1 if account in activated else 0
-                return self.send(200, {'plan_type': 'team' if account == 'b-sooner' else plan,
+                return self.send(200, {'plan_type': 'team' if account in targets else plan,
                     'credits': {'has_credits': False, 'unlimited': False},
                     'rate_limit': {'allowed': True, 'limit_reached': False,
                     'primary_window': {'used_percent': used, 'limit_window_seconds': 18000, 'reset_at': reset},
-                    'secondary_window': {'used_percent': 5 if account in ('b-sooner', 'd-backup') else 100,
+                    'secondary_window': {'used_percent': 5 if account in targets or account in free_plans else 100,
                                          'limit_window_seconds': 604800, 'reset_after_seconds': 86400}}})
             return self.send(200, {'plan_type': plan, 'rate_limit': {
                 'allowed': True,
@@ -221,7 +231,7 @@ def main():
             if warmup_e2e and '"ping"' in text:
                 assert 'max_output_tokens' not in request and request['store'] is False
                 assert request['instructions'] == 'Reply only with OK.'
-                assert self.headers.get('ChatGPT-Account-ID') == account
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
                 if safe_failure:
                     probe_started.set()
                     probe_release.wait(8)
@@ -282,7 +292,7 @@ def main():
                 f.write_text(value)
         for account, (priority, _) in accounts.items():
             (auths / (account + '.json')).write_text(json.dumps({
-                'type': 'codex', 'access_token': 'synthetic-' + account, 'account_id': account,
+                'type': 'codex', 'access_token': tokens[account], 'account_id': workspaces[account],
                 'email': account + '@example.invalid', 'expired': '2099-01-01T00:00:00Z',
                 'disabled': False, 'priority': priority}))
         (plugins / (PLUGIN + '.so')).write_bytes(Path(args.library).read_bytes())
@@ -407,12 +417,12 @@ plugins:
                 for _ in range(8): view()
                 assert len(quota_calls) == calls and messages == [], 'monitor triggered upstream work'
                 try:
-                    wait(lambda: bool(messages), 'warmup through two idle reads', timeout=255)
+                    wait(lambda: len(messages) >= len(targets), 'warmup through two idle reads', timeout=255)
                 except AssertionError:
                     print('WARMUP FIXTURE', outcome(), 'paused:', view().get('warmup_error'), 'quota calls:', len(quota_calls), flush=True)
                     raise
-                assert messages == ['b-sooner'], (messages, outcome())
-                assert upstream_requests[0]['model'] == 'gpt-6-luna', 'warmup did not use its default model'
+                assert sorted(messages) == sorted(targets), (messages, outcome())
+                assert all(req['model'] == MODEL for req in upstream_requests), 'warmup did not use its default model'
                 if safe_failure:
                     list_path = '/v0/management/auth-files'
                     row = lambda: next(a for a in json.loads(api(list_path))['files'] if a['name'] == 'b-sooner.json')
@@ -430,25 +440,29 @@ plugins:
                     assert messages == ['b-sooner'] * 3, messages
                     print('PASS warmup isolation: real pinned 429 did not alter CPA health or the concurrent and subsequent user requests', flush=True)
                     return
-                sent = wait(lambda: outcome().get('b-sooner.json') in ('sent', 'confirmed'), 'warmup completed')
-                assert sent and all(outcome().get(f'{x}.json') == 'quota_blocked' for x in ['a-later','c-third']), outcome()
+                def targets_in(*states):
+                    latest = outcome()
+                    return all(latest.get(a + '.json') in states for a in targets)
+                wait(lambda: targets_in('sent', 'confirmed'), 'warmup completed')
+                exhausted_targets = set(accounts) - targets - free_plans
+                assert all(outcome().get(x + '.json') == 'quota_blocked' for x in exhausted_targets), outcome()
                 state = json.loads((warmup_state/'warmup-attempts.json').read_bytes())
-                assert len(state) == 1, state
-                claim = next(iter(state.values()))
-                assert ((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset), state
-                wait(lambda: outcome().get('b-sooner.json') == 'confirmed', 'two stable post-warmup observations', timeout=220)
+                expected_keys = {hashlib.sha256(f'codex-member\0{workspaces[a]}\0{a}'.encode()).hexdigest() for a in targets}
+                assert set(state) == expected_keys, state
+                assert all((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset
+                           for claim in state.values()), state
+                wait(lambda: targets_in('confirmed'), 'two stable post-warmup observations', timeout=220)
                 rows = {r['id']: r for r in view()['accounts']}
-                assert rows['b-sooner.json']['quota']['plan_type'] == 'team'
-                assert not rows['b-sooner.json'].get('five_hour_idle'), 'confirmed timer shown as idle'
+                assert all(rows[x + '.json']['quota']['plan_type'] == 'team' and not rows[x + '.json'].get('five_hour_idle') for x in targets)
                 free = rows['d-backup.json']
                 assert free.get('free_plan_excluded') and free['availability'] == 'ready' and not free.get('warmup_status'), free
-                assert all(rows[f'{x}.json'].get('five_hour_idle') for x in ['a-later','c-third','d-backup']), rows.keys()
-                assert messages == ['b-sooner'], messages
+                assert all(rows[x + '.json'].get('five_hour_idle') for x in set(accounts) - targets), rows.keys()
+                assert sorted(messages) == sorted(targets), messages
                 api(BASE + '/config', {'warmup_after_reset':False}, 'PATCH')
                 wait(lambda: not any(outcome().values()), 'warmup disabled and status cleared')
-                assert messages == ['b-sooner'], messages
-                start = 'already idle' if already_idle else 'natural reset'
-                print(f'PASS warmup: {start}, Team without balance, short uncapped request, exact credential, exhausted and Free skipped, persisted claim, confirmed timer, disable and read-only monitor', flush=True)
+                assert sorted(messages) == sorted(targets), messages
+                scenario = 'two members of one Team workspace' if member_pair else 'one already-idle Team member'
+                print(f'PASS warmup: {scenario}, one uncapped request and durable claim per member, no reported balance, exhausted and Free skipped, confirmed timers', flush=True)
                 return
             if args.warmup_probe == 'verify':
                 target = next(r for r in json.loads(api('/v8/management/credentials'))['files'] if r['name'] == 'b-sooner.json')

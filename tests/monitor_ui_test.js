@@ -70,7 +70,7 @@ async function main() {
     {id:'primary', availability:'ready', next_refresh:after(2), quota:{...quota,read_at:after(-56/60),five_hour:{utilization:0,resets_at:after(300)}}, five_hour_idle:true, warmup_status:'traffic_in_flight'},
     {id:'cached', five_hour_idle:true, availability:'stale', next_refresh:after(1), last_error:'quota_http_503', quota:{read_at:after(-6),five_hour:{utilization:0,resets_at:after(131)}}, warmup_status:'<unexpected status>'},
     {id:'monthly', availability:'ready', next_refresh:'0001-01-01T00:00:00Z', quota:{five_hour_absent:true,seven_day:{utilization:76}}},
-    {id:'unread', availability:'unknown'},
+    {id:'unread', availability:'unknown', warmup_status:'identity_unclear'},
   ]};
   submit('secret');requests[1].resolve({ok:true,status:200,json:async()=>populated});await tick();
   assert.equal(element('private').hidden,false);
@@ -90,6 +90,7 @@ async function main() {
   assert.doesNotMatch(cards()[2].textContent,/Quota usable|Last offered/);
   assert.match(list.textContent,/Timer not started/);
   assert.match(list.textContent,/Warmup waiting · normal requests running/);
+  assert.match(cards()[3].textContent,/Warmup skipped · account identity unclear/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');
   assert.match(list.textContent,/2h 11m left/);
   assert.match(list.textContent,/2d 4h left/);

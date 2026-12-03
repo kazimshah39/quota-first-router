@@ -36,7 +36,7 @@ func TestWarmupLedgerExclusiveAndDurable(t *testing.T) {
 		t.Fatalf("second owner: %v", err)
 	}
 	now := time.Unix(2_000_000_000, 0)
-	key := warmupAccountKey("account")
+	key := warmupMemberKey("account", "test-user")
 	if ok, err := l.claim(key, now.Add(-time.Minute), now, false); err != nil || !ok {
 		t.Fatalf("first claim = %v %v", ok, err)
 	}
@@ -71,7 +71,7 @@ func TestWarmupWeeklyRecoveryClaimSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Unix(2_000_000_000, 0)
-	key := warmupAccountKey("recovery")
+	key := warmupMemberKey("recovery", "test-user")
 	if ok, err := l.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
 		t.Fatalf("original claim: %v %v", ok, err)
 	}

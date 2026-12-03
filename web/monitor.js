@@ -257,6 +257,7 @@
   const warmupNotice = {
    sent: 'Warmup sent · checking timer', checking: 'Warmup checking · waiting for timer',
    confirmed: timerActive ? 'Timer started by warmup' : '', window_active: timerActive ? 'Timer running · warmup not confirmed' : '',
+   identity_unclear: 'Warmup skipped · account identity unclear',
    refused: 'Warmup couldn’t start timer · request refused', not_confirmed: 'Warmup couldn’t confirm timer'
   }[a.warmup_status] || idleReason;
   if (warmupNotice) account.append(node('p', warmupNotice, a.warmup_status === 'refused' ? 'account-notice warning' : 'account-notice muted'));

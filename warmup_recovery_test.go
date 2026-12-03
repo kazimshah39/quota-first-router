@@ -47,7 +47,7 @@ func TestWeeklyRecoveryRequiresRolloverAndTwoReadyIdleReads(t *testing.T) {
 		}, false},
 		{"changed account", func(s *quotaSnapshot, i int) {
 			if i > 0 {
-				s.warmupAccountKey = warmupAccountKey("different-account")
+				s.warmupAccountKey = warmupMemberKey("different-account", "test-user")
 			}
 		}, false},
 	} {

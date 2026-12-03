@@ -1,8 +1,6 @@
 package main
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"time"
 )
 
@@ -16,13 +14,6 @@ const (
 	// not the dashboard's rendering or scheduler traffic.
 	warmupMaxLateness = 10 * time.Minute
 )
-
-// Only an explicitly identified provider account can acquire a warmup claim.
-// Do not use credential file names, labels or rotating tokens as account keys.
-func warmupAccountKey(accountID string) string {
-	sum := sha256.Sum256([]byte("codex\x00" + accountID))
-	return hex.EncodeToString(sum[:])
-}
 
 type warmupWindowState struct {
 	key           string

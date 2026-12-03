@@ -402,11 +402,7 @@ func (f *httpQuotaFetcher) Fetch(ctx context.Context, c credential) (quotaSnapsh
 		return quotaSnapshot{}, err
 	}
 	s.Identity = c.identity()
-	// Use the provider account ID, not the credential file, email or token.
-	// Copies of the same OAuth credential must share the same warmup claim.
-	if id := strings.TrimSpace(c.AccountID); id != "" {
-		s.warmupAccountKey = warmupAccountKey(id)
-	}
+	s.warmupAccountKey = c.warmupMemberKey()
 	return s, nil
 }
 

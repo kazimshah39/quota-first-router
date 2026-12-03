@@ -15,7 +15,7 @@ func warmupSnapshot(at, reset time.Time, used float64) quotaSnapshot {
 		Provider: "codex", ReadAt: at,
 		FiveHour:               &quotaWindow{Utilization: &used, ResetsAt: &reset},
 		Weekly:                 quotaWindow{Utilization: &weeklyUsed, ResetsAt: &weeklyReset},
-		warmupAccountKey:       warmupAccountKey("synthetic-account"),
+		warmupAccountKey:       warmupMemberKey("synthetic-account", "test-user"),
 		warmupFiveHourReported: true,
 		warmupAbsoluteReset:    true,
 		warmupProviderAllows:   true,
@@ -83,7 +83,11 @@ func TestWarmupUncertainReset(t *testing.T) {
 		{"stale", []quotaSnapshot{active, idle, later}, two.Add(5 * time.Minute)},
 		{"zero but fixed boundary", []quotaSnapshot{active, idle, warmupSnapshot(two, one.Add(warmupWindow), 0)}, two},
 		{"no absolute reset", []quotaSnapshot{active, idle, func() quotaSnapshot { s := later; s.warmupAbsoluteReset = false; return s }()}, two},
-		{"credential changed accounts", []quotaSnapshot{active, idle, func() quotaSnapshot { s := later; s.warmupAccountKey = warmupAccountKey("different"); return s }()}, two},
+		{"credential changed accounts", []quotaSnapshot{active, idle, func() quotaSnapshot {
+			s := later
+			s.warmupAccountKey = warmupMemberKey("different", "test-user")
+			return s
+		}()}, two},
 		{"real traffic starts between idle readings", []quotaSnapshot{active, idle, warmupSnapshot(two, two.Add(warmupWindow-5*time.Second), 1)}, two},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -167,7 +171,7 @@ func TestWarmupQuotaEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.warmupAccountKey = warmupAccountKey("synthetic-account")
+			s.warmupAccountKey = warmupMemberKey("synthetic-account", "test-user")
 			if got := warmupQuotaReady(s, "gpt-test", at, 5*time.Minute); got != tc.ready {
 				t.Fatalf("warmup ready = %v, want %v", got, tc.ready)
 			}

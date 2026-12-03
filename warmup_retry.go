@@ -125,7 +125,7 @@ func (w *warmupWorker) retryCandidates(e *engine) ([]warmupCandidate, error) {
 			}
 			continue
 		}
-		if s.WarmupStatus != "confirmed" {
+		if s.WarmupStatus != "confirmed" && s.WarmupStatus != warmupIdentityUnclear {
 			s.WarmupStatus = "checking"
 			e.states[id] = s
 		}

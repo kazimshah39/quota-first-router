@@ -63,13 +63,24 @@ func (e *engine) monitor() monitorSnapshot {
 	s.WarmupError = e.warmupError
 	s.TotalAccounts = len(e.states)
 	ids := make([]string, 0, len(e.states))
-	for id := range e.states {
+	members := make(map[string]int)
+	for id, a := range e.states {
 		ids = append(ids, id)
+		if e.cfg.WarmupEnabled && a.Snapshot != nil && a.Snapshot.warmupAccountKey != "" {
+			members[a.Snapshot.warmupAccountKey]++
+		}
 	}
 	sort.Strings(ids)
 	for _, id := range ids[:min(len(ids), monitorAccountLimit)] {
 		a := e.states[id]
-		s.Accounts = append(s.Accounts, monitorAccount{ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures, NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown", WarmupStatus: a.WarmupStatus, FiveHourIdle: a.LastError == "" && a.Snapshot != nil && !a.WarmupWindow.idleSince.IsZero() && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))})
+		fresh := a.LastError == "" && a.Snapshot != nil && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))
+		idle := fresh && !a.WarmupWindow.idleSince.IsZero()
+		status := a.WarmupStatus
+		if e.cfg.WarmupEnabled && fresh && a.Snapshot.warmupFiveHourReported && !a.Snapshot.confirmedFree() &&
+			(a.Snapshot.warmupAccountKey == "" || idle && members[a.Snapshot.warmupAccountKey] > 1) {
+			status = warmupIdentityUnclear
+		}
+		s.Accounts = append(s.Accounts, monitorAccount{ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures, NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown", WarmupStatus: status, FiveHourIdle: idle})
 	}
 	e.mu.RUnlock()
 	// Quota snapshots are immutable after publication by refreshQuota. Copy and

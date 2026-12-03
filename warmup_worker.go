@@ -110,13 +110,13 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	reason, err := w.cpa.eligible(check, warmupPinnedAccount{c.id, c.index}, model)
 	cred := credential{}
 	if err == nil && reason == "" {
-		var ok bool
-		if cred, ok = e.warmupCredential(c); !ok {
-			reason = "credential_unavailable"
-		} else if busy, checkErr := w.cpa.busy(check); checkErr != nil {
-			err = checkErr
-		} else if busy {
-			reason = "traffic_in_flight"
+		cred, reason = e.warmupCredential(c)
+		if reason == "" {
+			if busy, checkErr := w.cpa.busy(check); checkErr != nil {
+				err = checkErr
+			} else if busy {
+				reason = "traffic_in_flight"
+			}
 		}
 	}
 	cancel()
@@ -240,7 +240,7 @@ func (e *engine) deferWarmup(c warmupCandidate, status string) {
 	if !ok || s.Index != c.index || s.Stamp != c.stamp || (!c.retry && !s.WarmupCycle.Equal(c.cycle)) {
 		return
 	}
-	if !c.retry {
+	if !c.retry || status == warmupIdentityUnclear {
 		s.WarmupStatus = status
 	}
 	s.WarmupRetryAt = e.now().Add(time.Minute)
@@ -286,6 +286,7 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 	if s.WarmupWindow.key != "" && s.WarmupWindow.key != snap.warmupAccountKey {
 		s.WarmupHandled, s.WarmupSentAt, s.WarmupConfirmEnd, s.WarmupConfirmRead, s.WarmupRetryAt = time.Time{}, time.Time{}, time.Time{}, time.Time{}, time.Time{}
 		s.WarmupStatus = ""
+		s.WarmupWindow = warmupWindowState{}
 		s.WarmupWeekly = warmupWeeklyRecovery{}
 		s.WarmupFirstReady = time.Time{}
 	}
