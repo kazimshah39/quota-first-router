@@ -293,7 +293,8 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 		ledger.restoreCycle(s, snap)
 	}
 	maxAge := min(cfg.MaxAge, 2*time.Minute)
-	if !warmupQuotaReady(snap, cfg.WarmupModel, now, maxAge) {
+	quotaReady := warmupQuotaReady(snap, cfg.WarmupModel, now, maxAge)
+	if !quotaReady {
 		s.WarmupFirstReady = time.Time{}
 	} else if s.WarmupFirstReady.IsZero() {
 		s.WarmupFirstReady = snap.ReadAt
@@ -305,7 +306,7 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 		s.WarmupCycle = s.WarmupWeekly.cycle(s.WarmupWindow, now)
 		s.WarmupRecovery = !s.WarmupCycle.IsZero()
 	}
-	if s.WarmupStatus == "quota_blocked" && warmupQuotaReady(snap, cfg.WarmupModel, now, maxAge) {
+	if s.WarmupStatus == "quota_blocked" && quotaReady {
 		s.WarmupStatus = ""
 	}
 	if snap.confirmedFree() {
@@ -314,9 +315,7 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 		return
 	}
 	if !s.WarmupCycle.IsZero() && s.WarmupHandled.Before(s.WarmupCycle) && !now.Before(s.WarmupRetryAt) {
-		if !snap.warmupSubscriptionOnly {
-			s.WarmupStatus = "billing_unverified"
-		} else if !warmupQuotaReady(snap, cfg.WarmupModel, now, min(cfg.MaxAge, 2*time.Minute)) {
+		if !quotaReady {
 			s.WarmupStatus = "quota_blocked"
 		} else if s.WarmupFirstReady.IsZero() || s.WarmupWindow.idlePairStart.Before(s.WarmupFirstReady) {
 			s.WarmupStatus = "awaiting_idle"

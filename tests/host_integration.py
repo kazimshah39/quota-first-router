@@ -188,7 +188,8 @@ def main():
                     fixture_reset = now - 1 if already_idle else now + 5
                 reset = activated.get(account, fixture_reset if now < fixture_reset else now + 18000)
                 used = 60 if now < fixture_reset else 1 if account in activated else 0
-                return self.send(200, {'plan_type': plan, 'credits': {'has_credits': False, 'unlimited': False, 'balance': '0'},
+                return self.send(200, {'plan_type': 'team' if account == 'b-sooner' else plan,
+                    'credits': {'has_credits': False, 'unlimited': False},
                     'rate_limit': {'allowed': True, 'limit_reached': False,
                     'primary_window': {'used_percent': used, 'limit_window_seconds': 18000, 'reset_at': reset},
                     'secondary_window': {'used_percent': 5 if account in ('b-sooner', 'd-backup') else 100,
@@ -217,12 +218,14 @@ def main():
             messages.append(account)
             upstream_requests.append(request)
             text = json.dumps(request.get('input'))
-            if safe_failure and '"ping"' in text:
-                assert request['max_output_tokens'] == 16 and request['store'] is False
+            if warmup_e2e and '"ping"' in text:
+                assert 'max_output_tokens' not in request and request['store'] is False
+                assert request['instructions'] == 'Reply only with OK.'
                 assert self.headers.get('ChatGPT-Account-ID') == account
-                probe_started.set()
-                probe_release.wait(8)
-                return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
+                if safe_failure:
+                    probe_started.set()
+                    probe_release.wait(8)
+                    return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
             if warmup_e2e:
                 activated[account] = int(time.time()) + 18000
             if 'QFR_CANCEL' in json.dumps(request.get('input')):
@@ -435,6 +438,7 @@ plugins:
                 assert ((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset), state
                 wait(lambda: outcome().get('b-sooner.json') == 'confirmed', 'two stable post-warmup observations', timeout=220)
                 rows = {r['id']: r for r in view()['accounts']}
+                assert rows['b-sooner.json']['quota']['plan_type'] == 'team'
                 assert not rows['b-sooner.json'].get('five_hour_idle'), 'confirmed timer shown as idle'
                 free = rows['d-backup.json']
                 assert free.get('free_plan_excluded') and free['availability'] == 'ready' and not free.get('warmup_status'), free
@@ -444,7 +448,7 @@ plugins:
                 wait(lambda: not any(outcome().values()), 'warmup disabled and status cleared')
                 assert messages == ['b-sooner'], messages
                 start = 'already idle' if already_idle else 'natural reset'
-                print(f'PASS warmup: {start}, exact credential, exhausted and Free accounts skipped, persisted claim, confirmed timer, disable and read-only monitor', flush=True)
+                print(f'PASS warmup: {start}, Team without balance, short uncapped request, exact credential, exhausted and Free skipped, persisted claim, confirmed timer, disable and read-only monitor', flush=True)
                 return
             if args.warmup_probe == 'verify':
                 target = next(r for r in json.loads(api('/v8/management/credentials'))['files'] if r['name'] == 'b-sooner.json')

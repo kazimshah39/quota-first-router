@@ -18,7 +18,6 @@ func warmupSnapshot(at, reset time.Time, used float64) quotaSnapshot {
 		warmupAccountKey:       warmupAccountKey("synthetic-account"),
 		warmupFiveHourReported: true,
 		warmupAbsoluteReset:    true,
-		warmupSubscriptionOnly: true,
 		warmupProviderAllows:   true,
 	}
 }
@@ -152,10 +151,11 @@ func TestWarmupQuotaEvidence(t *testing.T) {
 		ready bool
 	}{
 		{"explicit eligible", `"allowed":true,"limit_reached":false,` + windows, credits, true},
-		{"no billing evidence", `"allowed":true,"limit_reached":false,` + windows, "", false},
-		{"paid balance", `"allowed":true,"limit_reached":false,` + windows, strings.Replace(credits, `"0.00"`, `1`, 1), false},
-		{"unlimited", `"allowed":true,"limit_reached":false,` + windows, strings.Replace(credits, `"unlimited":false`, `"unlimited":true`, 1), false},
-		{"incomplete credits", `"allowed":true,"limit_reached":false,` + windows, `,"credits":{"balance":0}`, false},
+		{"Team with no credits field", `"allowed":true,"limit_reached":false,` + windows, `,"plan_type":"team"`, true},
+		{"Team with no balance", `"allowed":true,"limit_reached":false,` + windows, `,"plan_type":"team","credits":{"has_credits":false,"unlimited":false}`, true},
+		{"paid balance", `"allowed":true,"limit_reached":false,` + windows, strings.Replace(credits, `"0.00"`, `1`, 1), true},
+		{"unlimited", `"allowed":true,"limit_reached":false,` + windows, strings.Replace(credits, `"unlimited":false`, `"unlimited":true`, 1), true},
+		{"incomplete credits", `"allowed":true,"limit_reached":false,` + windows, `,"credits":{"balance":0}`, true},
 		{"missing allowance confirmation", `"limit_reached":false,` + windows, credits, false},
 		{"global block", `"allowed":false,"limit_reached":true,` + windows, credits, false},
 		{"guessed duration", `"allowed":true,"limit_reached":false,` + strings.Replace(windows, `"limit_window_seconds":18000,`, ``, 1), credits, false},

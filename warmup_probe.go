@@ -32,7 +32,7 @@ func (p warmupProbe) send(ctx context.Context, c credential, model string) strin
 	defer cleanup()
 	body, _ := json.Marshal(map[string]any{
 		"model": model, "input": []any{map[string]any{"type": "message", "role": "user", "content": []any{map[string]any{"type": "input_text", "text": "ping"}}}},
-		"instructions": "Reply only with OK.", "tools": []any{}, "stream": true, "store": false, "max_output_tokens": 16,
+		"instructions": "Reply only with OK.", "tools": []any{}, "stream": true, "store": false,
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {

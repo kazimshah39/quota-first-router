@@ -88,8 +88,11 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
 		var body map[string]any
-		if r.Method != "POST" || r.URL.Path != "/probe" || r.Header.Get("Authorization") != "Bearer test-oauth" || r.Header.Get("ChatGPT-Account-ID") != "test-account" || json.NewDecoder(r.Body).Decode(&body) != nil || body["model"] != "gpt-test" || body["store"] != false || body["max_output_tokens"] != float64(16) {
+		if r.Method != "POST" || r.URL.Path != "/probe" || r.Header.Get("Authorization") != "Bearer test-oauth" || r.Header.Get("ChatGPT-Account-ID") != "test-account" || json.NewDecoder(r.Body).Decode(&body) != nil || body["model"] != "gpt-test" || body["store"] != false || body["instructions"] != "Reply only with OK." {
 			t.Error("wrong pinned request")
+		}
+		if _, ok := body["max_output_tokens"]; ok {
+			t.Error("warmup must not set a token cap")
 		}
 		switch mode.Load() {
 		case 1:

@@ -247,8 +247,18 @@
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
   if (a.last_error) account.append(node('p', 'Quota check failed: ' + a.last_error, 'account-notice bad'));
-  const idleReason = a.five_hour_idle && !stale ? {awaiting_idle: 'Warmup waiting for a fresh quota check', pending: 'Warmup queued', quota_blocked: 'Warmup waiting for quota', billing_unverified: 'Warmup skipped · paid credits cannot be ruled out', traffic_in_flight: 'Warmup waiting for normal requests to finish', already_attempted: 'Warmup already tried for this idle window', warmup_skipped: 'Warmup skipped · account or traffic changed', credential_unavailable: 'Warmup skipped · account unavailable', model_unavailable: 'Warmup skipped · model unavailable', cpa_unavailable: 'Warmup waiting for a router check'}[a.warmup_status] : '';
-  const warmupNotice = {refused: 'Warmup request refused', checking: 'Checking whether the five-hour window started', window_active: 'Five-hour window active · warmup not confirmed', not_confirmed: 'Warmup not confirmed'}[a.warmup_status] || idleReason;
+  const idleReason = a.five_hour_idle && !stale ? {
+   awaiting_idle: 'Warmup waiting · fresh quota check', pending: 'Warmup queued', quota_blocked: 'Warmup waiting · quota unavailable',
+   traffic_in_flight: 'Warmup waiting · normal requests running', already_attempted: 'Warmup already tried for this window',
+   warmup_skipped: 'Warmup skipped · account or traffic changed', credential_unavailable: 'Warmup skipped · account unavailable',
+   model_unavailable: 'Warmup skipped · model unavailable', cpa_unavailable: 'Warmup waiting · router check'
+  }[a.warmup_status] : '';
+  const timerActive = !stale && !a.five_hour_idle && Date.parse(a.quota?.five_hour?.resets_at) > now;
+  const warmupNotice = {
+   sent: 'Warmup sent · checking timer', checking: 'Warmup checking · waiting for timer',
+   confirmed: timerActive ? 'Timer started by warmup' : '', window_active: timerActive ? 'Timer running · warmup not confirmed' : '',
+   refused: 'Warmup couldn’t start timer · request refused', not_confirmed: 'Warmup couldn’t confirm timer'
+  }[a.warmup_status] || idleReason;
   if (warmupNotice) account.append(node('p', warmupNotice, a.warmup_status === 'refused' ? 'account-notice warning' : 'account-notice muted'));
   return account;
  }

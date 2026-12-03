@@ -62,7 +62,6 @@ type quotaSnapshot struct {
 	// routing parser can infer the first window's duration from its position.
 	warmupFiveHourReported bool
 	warmupAbsoluteReset    bool
-	warmupSubscriptionOnly bool
 	warmupProviderAllows   bool
 	warmupAccountKey       string
 }
@@ -77,23 +76,6 @@ func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
 		return quotaSnapshot{}, errors.New("invalid_codex_rate_limit")
 	}
 	s := quotaSnapshot{Provider: "codex", ReadAt: now, PlanType: stringValue(doc, "plan_type", "planType"), Models: map[string][]quotaWindow{}}
-	// Only accept an explicit, consistent report of no available paid credits.
-	// Missing or contradictory data is not evidence for a consuming request.
-	if credits, ok := mapValue(doc, "credits"); ok {
-		hasCredits, h := boolValue(credits, "has_credits", "hasCredits")
-		unlimited, u := boolValue(credits, "unlimited")
-		balance, b := numberValue(credits, "balance")
-		if !b {
-			if raw, ok := fieldValue(credits, "balance"); ok {
-				if str, ok := raw.(string); ok {
-					var err error
-					balance, err = strconv.ParseFloat(strings.TrimSpace(str), 64)
-					b = err == nil
-				}
-			}
-		}
-		s.warmupSubscriptionOnly = h && !hasCredits && u && !unlimited && b && balance == 0
-	}
 	var windows []quotaWindow
 	for i, names := range [][2]string{{"primary_window", "primaryWindow"}, {"secondary_window", "secondaryWindow"}} {
 		wraw, exists := mapValue(rate, names[0], names[1])
