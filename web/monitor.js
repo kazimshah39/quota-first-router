@@ -256,7 +256,7 @@
   const timerActive = !stale && !a.five_hour_idle && Date.parse(a.quota?.five_hour?.resets_at) > now;
   const warmupNotice = {
    sent: 'Warmup sent · checking timer', checking: 'Warmup checking · waiting for timer',
-   confirmed: timerActive ? 'Timer started by warmup' : '', window_active: timerActive ? 'Timer running · warmup not confirmed' : '',
+   window_active: timerActive ? 'Timer running · warmup not confirmed' : '',
    identity_unclear: 'Warmup skipped · account identity unclear',
    refused: 'Warmup couldn’t start timer · request refused', not_confirmed: 'Warmup couldn’t confirm timer'
   }[a.warmup_status] || idleReason;

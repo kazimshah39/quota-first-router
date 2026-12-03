@@ -110,7 +110,7 @@ async function main() {
   element('filter-all').click();
   element('refresh').click();requests[2].resolve({ok:true,status:200,json:async()=>populated});await tick();
   const named = {...populated, accounts:[
-    {id:'codex-9router-527e014a-alex+work@example.test.json', availability:'exhausted', quota:{...quota, other_windows:[{utilization:100,resets_at:after(10)}], model_windows:{'gpt-example':[{utilization:100,resets_at:after(3)}]}}, priority:0},
+    {id:'codex-9router-527e014a-alex+work@example.test.json', availability:'exhausted', quota:{...quota, other_windows:[{utilization:100,resets_at:after(10)}], model_windows:{'gpt-example':[{utilization:100,resets_at:after(3)}]}}, priority:0, warmup_status:'confirmed'},
     {id:'codex-abcd1234-different@example.test-plus.json', email:'alex+work@example.test', availability:'ready', quota:{...quota, model_windows:{}}, priority:10, warmup_status:'refused'},
     {id:'codex-12345678-non-email.json', availability:'unknown'},
     {id:'codex-aabb1234-other@example.test-free.json', email:'user-name@googlemail.com', availability:'exhausted', free_plan_excluded:true, priority:20, quota:{plan_type:'free'}},
@@ -123,6 +123,8 @@ async function main() {
   assert.ok(cards().every(card=>!card.textContent.includes('Priority')));
   assert.match(list.textContent,/19m left/);
   assert.match(cards()[1].textContent,/Warmup couldn’t start timer · request refused/);
+  assert.match(cards()[2].textContent,/19m left/,'confirmed warmup still shows the normal reset timer');
+  assert.doesNotMatch(cards()[2].textContent,/warmup/i,'confirmed warmup does not add a notice');
   assert.doesNotMatch(cards()[2].textContent,/Other quota limit reached/);
   assert.match(cards()[2].textContent,/gpt-example quota limit reached/);
   assert.equal(cards()[2].dataset.exhausted,'true');
