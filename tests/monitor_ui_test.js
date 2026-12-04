@@ -197,12 +197,15 @@ async function main() {
   reset().click();
   assert.match(requests[9].url,/reset-credits\?auth_index=first&observed_at=\d+$/);
   assert.equal(requests[9].options.method,'GET');
-  respond(9,{code:'ready',available_count:1,ticket:'synthetic-token'});await tick();
+  const expiry = mins => new Date(Date.now()+mins*60_000).toISOString();
+  respond(9,{code:'ready',available_count:1,ticket:'synthetic-token',credit_expires_at:expiry(3*1440+8*60+10)});await tick();
   assert.match(element('reset-message').textContent,/use one credit/);
+  assert.match(element('reset-message').textContent,/This credit expires in 3 days and 8 hours\./);
   element('reset-close').click();
   assert.equal(requests.length,10,'Cancel did not consume a credit');
   assert.equal(reset().focused,true);
-  reset().click();respond(10,{code:'ready',available_count:1,ticket:'fresh-token'});await tick();
+  reset().click();respond(10,{code:'ready',available_count:1,ticket:'fresh-token',credit_expires_at:expiry(75)});await tick();
+  assert.match(element('reset-message').textContent,/This credit expires in 1 hour\./);
   element('reset-confirm').click();element('reset-confirm').click();
   assert.equal(requests.length,12,'double click only submits once');
   assert.equal(requests[11].options.method,'POST');
@@ -211,7 +214,14 @@ async function main() {
   assert.match(element('reset-message').textContent,/Could not confirm the reset/);
   assert.equal(requests[12].options.method,undefined,'only the monitor is refreshed');
   assert.equal(requests.length,13);
-  console.log('PASS monitor: quota bars, shared read timing, inline warnings, theme, logout race, and confirmed reset control');
+  respond(12,resetView);await tick();
+  element('reset-close').click();
+  for (const [i, end, text] of [[13, null, /No expiry reported/], [14, expiry(-1), /may have expired/], [15, expiry(0.5), /less than 1 minute/]]) {
+    reset().click();respond(i,{code:'ready',available_count:1,ticket:'fresh-token',credit_expires_at:end});await tick();
+    assert.match(element('reset-message').textContent,text);
+    element('reset-close').click();
+  }
+  console.log('PASS monitor: quota bars, timing, theme, logout, reset confirmation and relative credit expiry');
 }
 
 async function routingOrder() {

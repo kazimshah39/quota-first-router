@@ -130,6 +130,20 @@
   finally{clearTimeout(timeout);if(controller===current)controller=null;$('refresh').disabled=false;if(current.signal.reason===hiddenAbort&&!document.hidden)load();else schedule();}
  }
  const resetCount = n => `${n} reset ${n === 1 ? 'credit' : 'credits'} left`;
+ function resetExpiry(value, now = Date.now()) {
+  const remaining = Date.parse(value) - now;
+  if (!Number.isFinite(remaining)) return 'No expiry reported for this credit.';
+  if (remaining <= 0) return 'This credit may have expired. Codex will check it again before use.';
+  const mins = Math.floor(remaining / 60000);
+  const hours = Math.floor(mins / 60);
+  const days = Math.floor(hours / 24);
+  const unit = (n, name) => `${n} ${name}${n === 1 ? '' : 's'}`;
+  let time = 'less than 1 minute';
+  if (days) time = [unit(days, 'day'), hours % 24 && unit(hours % 24, 'hour')].filter(Boolean).join(' and ');
+  else if (hours) time = unit(hours, 'hour');
+  else if (mins) time = unit(mins, 'minute');
+  return `This credit expires in ${time}.`;
+ }
  const resetMessages = {
   reset: 'Codex reset the limits. Quota will refresh shortly.',
   already_redeemed: 'This credit was already used. Quota will refresh shortly.',
@@ -171,8 +185,7 @@
    if (resetAction !== action || !resetDialog.open) return;
    if (result.code === 'ready' && result.ticket && Number.isSafeInteger(result.available_count)) {
     action.ticket = result.ticket;
-    const expiry = result.credit_expires_at ? ` It expires ${stamp(result.credit_expires_at)}.` : '';
-    $('reset-message').textContent = `${resetCount(result.available_count)}. This will use one credit to reset this account’s Codex limits.${expiry}`;
+    $('reset-message').textContent = `${resetCount(result.available_count)}. This will use one credit to reset this account’s Codex limits. ${resetExpiry(result.credit_expires_at)}`;
     $('reset-confirm').hidden = false;
     $('reset-confirm').disabled = false;
    } else showResetResult(result.code === 'access_rejected' ? 'Management access was rejected.' :
