@@ -24,6 +24,7 @@ type warmupLedger struct {
 	lock    *flock.Flock
 	retries map[string]warmupRetryRecord
 	cycles  warmupCycles
+	upgrade map[string]warmupUpgradeRecord
 }
 
 // State is provisioned explicitly, so deleting the journal cannot silently reset
@@ -59,6 +60,9 @@ func openWarmupLedger(dir string) (*warmupLedger, error) {
 	}
 	if err == nil {
 		l.cycles.records, err = l.readCycles()
+	}
+	if err == nil {
+		l.upgrade, err = l.readUpgrade()
 	}
 	if err != nil {
 		l.close()
@@ -113,11 +117,15 @@ func (l *warmupLedger) read() (map[string]int64, error) {
 // has no trustworthy new cycle ID on its own. A verified weekly recovery
 // can also supply a real provider boundary.
 func (l *warmupLedger) claim(key string, cycle, now time.Time, anchored bool) (bool, error) {
-	if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 32 || cycle.Unix() <= 0 || cycle.After(now) {
-		return false, errWarmupLedger
-	}
 	entries, err := l.read()
 	if err != nil {
+		return false, errWarmupLedger
+	}
+	return l.claimWithEntries(entries, key, cycle, now, anchored)
+}
+
+func (l *warmupLedger) claimWithEntries(entries map[string]int64, key string, cycle, now time.Time, anchored bool) (bool, error) {
+	if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 32 || cycle.Unix() <= 0 || cycle.After(now) {
 		return false, errWarmupLedger
 	}
 	last, exists := entries[key]

@@ -111,7 +111,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cpa', required=True)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure'], help='Test warmup transport feasibility only')
+    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade'], help='Test warmup transport feasibility only')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
     args = parser.parse_args()
     if os.environ.get('QFR_ISOLATED') != '1':
@@ -144,10 +144,11 @@ def main():
     probe_started = threading.Event()
     probe_release = threading.Event()
     probe_disconnected = threading.Event()
-    warmup_e2e = args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
+    upgrade = args.warmup_probe == 'upgrade'
+    warmup_e2e = upgrade or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
     safe_failure = args.warmup_probe == 'safe-failure'
-    already_idle = args.warmup_probe in ('idle-feature', 'safe-failure')
-    member_pair = args.warmup_probe == 'feature'
+    already_idle = upgrade or args.warmup_probe in ('idle-feature', 'safe-failure')
+    member_pair = upgrade or args.warmup_probe == 'feature'
     targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
     workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
     tokens = {a: 'synthetic-' + a for a in accounts}
@@ -286,7 +287,8 @@ def main():
         warmup_state = root / 'warmup-state'
         if warmup_e2e:
             warmup_state.mkdir(mode=0o700)
-            for filename, value in {'warmup-attempts.lock': '', 'warmup-attempts.json': '{}', 'cpa-management.key': 'synthetic-management-key'}.items():
+            old_claim = {'81c651f716984e4097d10de619248be434969b74344295e830ad9c93e1ba9d2a': int(time.time()) - 7 * 3600} if upgrade else {}
+            for filename, value in {'warmup-attempts.lock': '', 'warmup-attempts.json': json.dumps(old_claim), 'cpa-management.key': 'synthetic-management-key'}.items():
                 f = warmup_state / filename
                 f.touch(mode=0o600)
                 f.write_text(value)
@@ -416,6 +418,23 @@ plugins:
                 calls = len(quota_calls)
                 for _ in range(8): view()
                 assert len(quota_calls) == calls and messages == [], 'monitor triggered upstream work'
+                if upgrade:
+                    def both_held():
+                        results = outcome()
+                        return all(results.get(a + '.json') == 'upgrade_wait' for a in targets)
+                    wait(both_held, 'both members held after upgrade', timeout=255)
+                    holds = json.loads((warmup_state/'warmup-upgrade.json').read_bytes())
+                    assert set(holds) == set(old_claim), holds
+                    record = next(iter(holds.values()))
+                    assert record['claim'] == next(iter(old_claim.values()))
+                    assert 5 * 3600 + 1190 <= record['hold_until'] - int(time.time()) <= 5 * 3600 + 1202, record
+                    assert messages == [], 'upgrade did not block a repeat warmup'
+                    assert message() in targets, 'normal routing failed during upgrade hold'
+                    assert len(messages) == 1, messages
+                    assert json.loads((warmup_state/'warmup-attempts.json').read_bytes()) == old_claim
+                    assert not view().get('warmup_error')
+                    print('PASS warmup upgrade: saved v0.2.2 workspace claim held both members, created no new claims, and allowed normal routing', flush=True)
+                    return
                 try:
                     wait(lambda: len(messages) >= len(targets), 'warmup through two idle reads', timeout=255)
                 except AssertionError:

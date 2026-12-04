@@ -108,7 +108,10 @@ async function main() {
   element('filter-available').click();
   assert.equal(element('connection').textContent,timing,'filters must not change the shared timing');
   element('filter-all').click();
-  element('refresh').click();requests[2].resolve({ok:true,status:200,json:async()=>populated});await tick();
+  const afterUpgrade = {...populated, accounts:[{...populated.accounts[0], warmup_status:'upgrade_wait'}, ...populated.accounts.slice(1)]};
+  element('refresh').click();requests[2].resolve({ok:true,status:200,json:async()=>afterUpgrade});await tick();
+  assert.match(list.textContent,/Warmup waiting · previous attempt before upgrade/);
+  assert.doesNotMatch(list.textContent,/Warmup queued/);
   const named = {...populated, accounts:[
     {id:'codex-9router-527e014a-alex+work@example.test.json', availability:'exhausted', quota:{...quota, other_windows:[{utilization:100,resets_at:after(10)}], model_windows:{'gpt-example':[{utilization:100,resets_at:after(3)}]}}, priority:0, warmup_status:'confirmed'},
     {id:'codex-abcd1234-different@example.test-plus.json', email:'alex+work@example.test', availability:'ready', quota:{...quota, model_windows:{}}, priority:10, warmup_status:'refused'},

@@ -250,6 +250,7 @@
   const idleReason = a.five_hour_idle && !stale ? {
    awaiting_idle: 'Warmup waiting · fresh quota check', pending: 'Warmup queued', quota_blocked: 'Warmup waiting · quota unavailable',
    traffic_in_flight: 'Warmup waiting · normal requests running', already_attempted: 'Warmup already tried for this window',
+   upgrade_wait: 'Warmup waiting · previous attempt before upgrade',
    warmup_skipped: 'Warmup skipped · account or traffic changed', credential_unavailable: 'Warmup skipped · account unavailable',
    model_unavailable: 'Warmup skipped · model unavailable', cpa_unavailable: 'Warmup waiting · router check'
   }[a.warmup_status] : '';

@@ -14,7 +14,7 @@ const warmupRetryDelay = 10 * time.Minute
 const warmupRetryExpires = 2 * warmupRetryDelay
 
 func warmupStateBytes(name string) int {
-	if name == warmupRetryFile || name == warmupCyclesFile {
+	if name == warmupRetryFile || name == warmupCyclesFile || name == warmupUpgradeFile {
 		return 2 * warmupLedgerBytes
 	}
 	return warmupLedgerBytes
@@ -64,6 +64,17 @@ func (l *warmupLedger) recordUncertain(key string, cycle, attemptedAt time.Time)
 
 // Consumes the retry slot before dispatch. A crash between this write and the
 // request skips the retry rather than risking duplication on restart.
+func (l *warmupLedger) claimRetry(key, workspace string, now time.Time) (upgradeHold bool, err error) {
+	entries, err := l.read()
+	if err != nil {
+		return false, err
+	}
+	if _, hold, err := l.workspaceUpgradeHold(entries, workspace, now); hold || err != nil {
+		return hold, err
+	}
+	return false, l.closeRetry(key)
+}
+
 func (l *warmupLedger) closeRetry(key string) error {
 	r, exists := l.retries[key]
 	if !exists || r.Closed {

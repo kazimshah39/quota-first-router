@@ -138,15 +138,19 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	if !w.stillReady(e, c, true) {
 		return false, true
 	}
-	claimed, catchUp := true, false
+	claimed, catchUp, upgradeHold := true, false, false
 	if c.retry {
-		err = w.ledger.closeRetry(c.key)
+		upgradeHold, err = w.ledger.claimRetry(c.key, cred.AccountID, e.now())
 	} else {
-		claimed, catchUp, err = w.ledger.claimAttempt(c, e.now())
+		claimed, catchUp, upgradeHold, err = w.ledger.claimAttempt(c, cred.AccountID, e.now())
 	}
 	if err != nil {
 		e.pauseWarmup()
 		return false, false
+	}
+	if upgradeHold {
+		e.deferWarmup(c, warmupUpgradeWaiting)
+		return false, true
 	}
 	if !claimed {
 		if !c.anchored && !w.ledger.cycleRecord(c.key).CatchUpUsed {
@@ -240,7 +244,7 @@ func (e *engine) deferWarmup(c warmupCandidate, status string) {
 	if !ok || s.Index != c.index || s.Stamp != c.stamp || (!c.retry && !s.WarmupCycle.Equal(c.cycle)) {
 		return
 	}
-	if !c.retry || status == warmupIdentityUnclear {
+	if !c.retry || status == warmupIdentityUnclear || status == warmupUpgradeWaiting {
 		s.WarmupStatus = status
 	}
 	s.WarmupRetryAt = e.now().Add(time.Minute)

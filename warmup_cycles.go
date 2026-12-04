@@ -120,28 +120,32 @@ func (w *warmupWorker) saveCycles(e *engine) error {
 	return w.ledger.writeCycles(updates)
 }
 
-func (l *warmupLedger) claimAttempt(c warmupCandidate, now time.Time) (claimed, catchUp bool, err error) {
+func (l *warmupLedger) claimAttempt(c warmupCandidate, workspace string, now time.Time) (claimed, catchUp, upgradeHold bool, err error) {
+	entries, err := l.read()
+	if err != nil {
+		return false, false, false, err
+	}
+	hasLegacy, hold, err := l.workspaceUpgradeHold(entries, workspace, now)
+	if hold || err != nil {
+		return false, false, hold, err
+	}
 	if !c.anchored {
-		entries, readErr := l.read()
-		if readErr != nil {
-			return false, false, readErr
-		}
 		if _, exists := entries[c.key]; !exists {
-			// Mark new unanchored starts before claiming, so a crash cannot
-			// mistake a new claim for a legacy one on the next start.
+			// Mark before claiming, so a crash cannot restore a catch-up slot.
 			err = l.consumeCatchUp(c.key)
+			catchUp = hasLegacy // No verified new boundary; never retry this catch-up.
 		} else {
 			catchUp, err = l.markCatchUp(c.key, now)
 			if err == nil && !catchUp {
-				return false, false, nil
+				return false, false, false, nil
 			}
 		}
 		if err != nil {
-			return false, false, err
+			return false, false, false, err
 		}
 	}
-	claimed, err = l.claim(c.key, c.cycle, now, c.anchored || catchUp)
-	return claimed, catchUp, err
+	claimed, err = l.claimWithEntries(entries, c.key, c.cycle, now, c.anchored || catchUp)
+	return claimed, catchUp, false, err
 }
 
 // An old legacy claim (which had no durable active boundary) must not block
