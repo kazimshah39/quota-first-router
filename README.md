@@ -98,7 +98,7 @@ The worker reconciles the roster and reset deadlines every 30 seconds and polls 
 
 ## Account quota monitor
 
-The read-only **Quota First Router** page shows quota left, reset timers, account filters, picks and polling issues. Open **How it works** for short examples. Public HTML is generic; account diagnostics require management login. A pick is not proof of which account served a request. See the [monitor guide](docs/monitor.md) and [release notes](https://github.com/kazimshah39/quota-first-router/releases). Optional warmup is off by default and requires [extra setup on Linux or macOS](docs/operations.md#optional-codex-warmup).
+The **Quota First Router** page shows quota left, reset timers, Codex reset credits, account filters, picks and polling issues. An authenticated operator can confirm spending one available reset credit for an account. Open **How it works** for short examples. Public HTML is generic; account diagnostics require management login. A pick is not proof of which account served a request. See the [monitor guide](docs/monitor.md) and [release notes](https://github.com/kazimshah39/quota-first-router/releases). Optional warmup is off by default and requires [extra setup on Linux or macOS](docs/operations.md#optional-codex-warmup).
 
 ## Authenticated diagnostics
 

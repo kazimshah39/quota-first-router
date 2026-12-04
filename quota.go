@@ -52,11 +52,12 @@ type quotaSnapshot struct {
 	// Some Codex plans expose only a long/monthly window, not a five-hour limit.
 	FiveHourAbsent bool `json:"five_hour_absent,omitempty"`
 	// Kept separately from reset ranking: all blocking windows matter.
-	Windows  []quotaWindow            `json:"other_windows,omitempty"`
-	Models   map[string][]quotaWindow `json:"model_windows,omitempty"`
-	PlanType string                   `json:"plan_type,omitempty"`
-	ReadAt   time.Time                `json:"read_at"`
-	Identity string                   `json:"-"`
+	Windows      []quotaWindow            `json:"other_windows,omitempty"`
+	Models       map[string][]quotaWindow `json:"model_windows,omitempty"`
+	PlanType     string                   `json:"plan_type,omitempty"`
+	ReadAt       time.Time                `json:"read_at"`
+	Identity     string                   `json:"-"`
+	ResetCredits *int                     `json:"reset_credits_available,omitempty"`
 
 	// Warmup needs explicit provider evidence. In particular, the legacy
 	// routing parser can infer the first window's duration from its position.
@@ -76,6 +77,12 @@ func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
 		return quotaSnapshot{}, errors.New("invalid_codex_rate_limit")
 	}
 	s := quotaSnapshot{Provider: "codex", ReadAt: now, PlanType: stringValue(doc, "plan_type", "planType"), Models: map[string][]quotaWindow{}}
+	if summary, ok := mapValue(doc, "rate_limit_reset_credits", "rateLimitResetCredits"); ok {
+		if n, ok := numberValue(summary, "available_count", "availableCount"); ok && n >= 0 && n <= maxResetCount && math.Trunc(n) == n {
+			count := int(n)
+			s.ResetCredits = &count
+		}
+	}
 	var windows []quotaWindow
 	for i, names := range [][2]string{{"primary_window", "primaryWindow"}, {"secondary_window", "secondaryWindow"}} {
 		wraw, exists := mapValue(rate, names[0], names[1])

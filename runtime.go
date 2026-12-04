@@ -70,7 +70,8 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 		return success(pluginapi.SchedulerPickResponse{})
 	case pluginabi.MethodManagementRegister:
 		return success(pluginapi.ManagementRegistrationResponse{
-			Routes:    []pluginapi.ManagementRoute{{Method: http.MethodGet, Path: statusPath}, {Method: http.MethodGet, Path: monitorPath}},
+			Routes: []pluginapi.ManagementRoute{{Method: http.MethodGet, Path: statusPath}, {Method: http.MethodGet, Path: monitorPath},
+				{Method: http.MethodGet, Path: resetCreditsPath}, {Method: http.MethodPost, Path: resetCreditsPath}},
 			Resources: []pluginapi.ResourceRoute{{Path: resourcePath, Menu: "Quota First Router", Description: "Account order, quota health and recent scheduler decisions"}, {Path: resourcePath + ".css"}, {Path: resourcePath + ".js"}},
 		})
 	case pluginabi.MethodManagementHandle:
@@ -98,6 +99,8 @@ func (p *pluginRuntime) configure(cfg config) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	e.resetCtx = ctx
+	e.resetProvider = &resetProvider{client: p.fetcher.client, endpoint: codexResetCreditsURL}
 	p.cancel = cancel
 	p.done = make(chan struct{})
 	done := p.done

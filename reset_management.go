@@ -1,0 +1,230 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"mime"
+	"net/http"
+	"strconv"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+)
+
+const resetCreditsPath = "/v0/management/plugins/" + pluginID + "/reset-credits"
+const maxResetTickets = 128
+
+type resetTicket struct {
+	index, id, member, credit string
+	expires                   time.Time
+}
+
+type resetActionResult struct {
+	Code      string     `json:"code"`
+	Count     *int       `json:"available_count,omitempty"`
+	Ticket    string     `json:"ticket,omitempty"`
+	ExpiresAt *time.Time `json:"credit_expires_at,omitempty"`
+}
+
+type resetTarget struct {
+	credential credential
+	id, member string
+}
+
+// Only use known Codex roster entries with a freshly validated OAuth member.
+// An old dialog must never apply to a different member replacing that file.
+func (e *engine) resetTarget(index, expectedID, expectedMember string) (resetTarget, bool) {
+	e.mu.RLock()
+	state, ok := e.states[expectedID]
+	eligible := ok && e.listErr == "" && state.Index == index && state.Provider == "codex" &&
+		state.Snapshot != nil && state.Snapshot.warmupAccountKey == expectedMember
+	e.mu.RUnlock()
+	if !eligible || expectedMember == "" {
+		return resetTarget{}, false
+	}
+	raw, err := e.host.Get(index)
+	var c credential
+	if err != nil || json.Unmarshal(raw, &c) != nil || c.Type != "codex" || c.Disabled || c.BaseURL != "" || c.warmupMemberKey() != expectedMember {
+		return resetTarget{}, false
+	}
+	if c.ProxyURL == "" {
+		c.ProxyURL = e.cfg.ProxyURL
+	}
+	return resetTarget{c, expectedID, expectedMember}, true
+}
+
+func (e *engine) resetAccount(index string) (string, string, bool) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	var id, member string
+	for name, state := range e.states {
+		if state.Index != index {
+			continue
+		}
+		if id != "" || state.Snapshot == nil || state.Snapshot.warmupAccountKey == "" {
+			return "", "", false
+		}
+		id, member = name, state.Snapshot.warmupAccountKey
+	}
+	return id, member, id != ""
+}
+
+func (e *engine) checkReset(ctx context.Context, index string, observedAt int64) (int, resetActionResult) {
+	select {
+	case e.resetSlots <- struct{}{}:
+		defer func() { <-e.resetSlots }()
+	default:
+		return 429, resetActionResult{Code: "try_later"}
+	}
+	id, member, ok := e.resetAccount(index)
+	e.mu.RLock()
+	current := e.states[id].Snapshot
+	e.mu.RUnlock()
+	if !ok || current == nil || current.ReadAt.UnixMilli() != observedAt {
+		return 409, resetActionResult{Code: "account_changed"}
+	}
+	target, ok := e.resetTarget(index, id, member)
+	if !ok {
+		return 409, resetActionResult{Code: "account_changed"}
+	}
+	bank, err := e.resetProvider.read(ctx, target.credential)
+	if err != nil {
+		return 502, resetActionResult{Code: "reset_credits_unavailable"}
+	}
+	if ctx.Err() != nil {
+		return 409, resetActionResult{Code: "check_again"}
+	}
+	now := e.now()
+	credit := bank.selectCredit("", now)
+	if credit.ID == "" {
+		return 200, resetActionResult{Code: "no_eligible_credit", Count: bank.Count}
+	}
+	expires := now.Add(resetTicketLifetime)
+	if credit.ExpiresAt != nil && credit.ExpiresAt.Before(expires) {
+		expires = *credit.ExpiresAt
+	}
+	ticket := newResetTicket()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for k, t := range e.resetTickets {
+		if !now.Before(t.expires) {
+			delete(e.resetTickets, k)
+		}
+	}
+	if len(e.resetTickets) >= maxResetTickets {
+		return 429, resetActionResult{Code: "try_later"}
+	}
+	e.resetTickets[ticket] = resetTicket{index, id, member, credit.ID, expires}
+	return 200, resetActionResult{Code: "ready", Count: bank.Count, Ticket: ticket, ExpiresAt: credit.ExpiresAt}
+}
+
+func (e *engine) useReset(ctx context.Context, ticket string) (int, resetActionResult) {
+	e.mu.Lock()
+	t, ok := e.resetTickets[ticket]
+	if !ok || !e.now().Before(t.expires) {
+		delete(e.resetTickets, ticket)
+		e.mu.Unlock()
+		return 409, resetActionResult{Code: "check_again"}
+	}
+	select {
+	case e.resetSlots <- struct{}{}:
+		defer func() { <-e.resetSlots }()
+	default:
+		e.mu.Unlock()
+		return 429, resetActionResult{Code: "try_later"}
+	}
+	if e.resetBusy[t.member] {
+		e.mu.Unlock()
+		return 409, resetActionResult{Code: "reset_in_progress"}
+	}
+	delete(e.resetTickets, ticket)
+	e.resetBusy[t.member] = true
+	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.resetBusy, t.member)
+		e.mu.Unlock()
+	}()
+	target, ok := e.resetTarget(t.index, t.id, t.member)
+	if !ok {
+		return 409, resetActionResult{Code: "account_changed"}
+	}
+	bank, err := e.resetProvider.read(ctx, target.credential)
+	if err != nil {
+		return 502, resetActionResult{Code: "reset_credits_unavailable"}
+	}
+	if bank.selectCredit(t.credit, e.now()).ID == "" {
+		return 409, resetActionResult{Code: "no_eligible_credit", Count: bank.Count}
+	}
+	if !e.now().Before(t.expires) || ctx.Err() != nil {
+		return 409, resetActionResult{Code: "check_again"}
+	}
+	if target, ok = e.resetTarget(t.index, t.id, t.member); !ok {
+		return 409, resetActionResult{Code: "account_changed"}
+	}
+	// Invalidate outstanding confirmations for this exact credit. A new
+	// explicit check can reuse its original, stable provider idempotency key.
+	e.mu.Lock()
+	for k, other := range e.resetTickets {
+		if other.member == t.member && other.credit == t.credit {
+			delete(e.resetTickets, k)
+		}
+	}
+	e.mu.Unlock()
+	code := e.resetProvider.redeem(ctx, target.credential, t.member, t.credit)
+	e.scheduleResetRefresh(t)
+	return 200, resetActionResult{Code: code}
+}
+
+func (e *engine) scheduleResetRefresh(t resetTicket) {
+	e.mu.Lock()
+	s, ok := e.states[t.id]
+	if ok && s.Index == t.index && s.Snapshot != nil && s.Snapshot.warmupAccountKey == t.member {
+		s.NextRefresh = time.Time{}
+		s.resetRefresh++
+		// A manual reset is not a natural rollover or evidence of a warmup.
+		s.WarmupWindow = warmupWindowState{key: t.member}
+		s.WarmupWeekly = warmupWeeklyRecovery{}
+		s.WarmupCycle, s.WarmupFirstReady, s.WarmupSentAt = time.Time{}, time.Time{}, time.Time{}
+		s.WarmupConfirmEnd, s.WarmupConfirmRead = time.Time{}, time.Time{}
+		s.WarmupStatus, s.WarmupRecovery = "", false
+		e.states[t.id] = s
+	}
+	e.mu.Unlock()
+	select {
+	case e.quotaWake <- struct{}{}:
+	default:
+	}
+}
+
+func (p *pluginRuntime) resetManagement(req pluginapi.ManagementRequest, headers http.Header) pluginapi.ManagementResponse {
+	response := func(status int, result resetActionResult) pluginapi.ManagementResponse {
+		body, _ := json.Marshal(result)
+		headers.Set("Content-Type", "application/json")
+		return pluginapi.ManagementResponse{StatusCode: status, Headers: headers, Body: body}
+	}
+	e := p.active.Load()
+	if e == nil || e.resetProvider == nil {
+		return response(503, resetActionResult{Code: "reset_credits_unavailable"})
+	}
+	switch req.Method {
+	case http.MethodGet:
+		index := req.Query.Get("auth_index")
+		observedAt, err := strconv.ParseInt(req.Query.Get("observed_at"), 10, 64)
+		if index == "" || len(index) > 256 || safeLabel(index) != index || err != nil || observedAt <= 0 {
+			return response(400, resetActionResult{Code: "invalid_request"})
+		}
+		return response(e.checkReset(e.resetCtx, index, observedAt))
+	case http.MethodPost:
+		var input struct {
+			Ticket string `json:"ticket"`
+		}
+		contentType, _, _ := mime.ParseMediaType(req.Headers.Get("Content-Type"))
+		if contentType != "application/json" || len(req.Body) > 1024 || json.Unmarshal(req.Body, &input) != nil || len(input.Ticket) != 48 {
+			return response(400, resetActionResult{Code: "invalid_request"})
+		}
+		return response(e.useReset(e.resetCtx, input.Ticket))
+	default:
+		return response(405, resetActionResult{Code: "invalid_request"})
+	}
+}

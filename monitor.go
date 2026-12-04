@@ -33,6 +33,7 @@ type monitorAccount struct {
 	FreePlanExcluded      bool           `json:"free_plan_excluded,omitempty"`
 	WarmupStatus          string         `json:"warmup_status,omitempty"`
 	FiveHourIdle          bool           `json:"five_hour_idle,omitempty"`
+	CanCheckResets        bool           `json:"can_check_resets,omitempty"`
 }
 type monitorSnapshot struct {
 	Version                  string              `json:"version"`
@@ -80,7 +81,8 @@ func (e *engine) monitor() monitorSnapshot {
 			(a.Snapshot.warmupAccountKey == "" || idle && members[a.Snapshot.warmupAccountKey] > 1) {
 			status = warmupIdentityUnclear
 		}
-		s.Accounts = append(s.Accounts, monitorAccount{ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures, NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown", WarmupStatus: status, FiveHourIdle: idle})
+		s.Accounts = append(s.Accounts, monitorAccount{ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures, NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown", WarmupStatus: status, FiveHourIdle: idle,
+			CanCheckResets: e.resetProvider != nil && e.listErr == "" && a.Snapshot != nil && a.Snapshot.warmupAccountKey != ""})
 	}
 	e.mu.RUnlock()
 	// Quota snapshots are immutable after publication by refreshQuota. Copy and
@@ -178,6 +180,9 @@ func monitorQuota(source *quotaSnapshot) (*quotaSnapshot, int) {
 
 func (p *pluginRuntime) management(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	headers := http.Header{"Cache-Control": {"no-store"}, "X-Content-Type-Options": {"nosniff"}, "Referrer-Policy": {"no-referrer"}}
+	if req.Path == resetCreditsPath {
+		return p.resetManagement(req, headers)
+	}
 	if req.Method != http.MethodGet {
 		return pluginapi.ManagementResponse{StatusCode: 405, Headers: headers}
 	}

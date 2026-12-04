@@ -22,15 +22,16 @@ type authHost interface {
 }
 
 type accountState struct {
-	Index       string         `json:"auth_index"`
-	Provider    string         `json:"provider"`
-	Stamp       string         `json:"-"`
-	Email       string         `json:"-"`
-	Priority    *int           `json:"-"`
-	Snapshot    *quotaSnapshot `json:"quota,omitempty"`
-	LastError   string         `json:"last_error,omitempty"`
-	NextRefresh time.Time      `json:"next_refresh"`
-	Failures    int            `json:"consecutive_failures"`
+	Index        string         `json:"auth_index"`
+	Provider     string         `json:"provider"`
+	Stamp        string         `json:"-"`
+	Email        string         `json:"-"`
+	Priority     *int           `json:"-"`
+	Snapshot     *quotaSnapshot `json:"quota,omitempty"`
+	LastError    string         `json:"last_error,omitempty"`
+	NextRefresh  time.Time      `json:"next_refresh"`
+	Failures     int            `json:"consecutive_failures"`
+	resetRefresh uint64
 
 	WarmupWindow      warmupWindowState    `json:"-"`
 	WarmupWeekly      warmupWeeklyRecovery `json:"-"`
@@ -46,25 +47,32 @@ type accountState struct {
 }
 
 type engine struct {
-	host         authHost
-	fetcher      quotaFetcher
-	cfg          config
-	now          func() time.Time
-	mu           sync.RWMutex
-	states       map[string]accountState
-	listErr      string
-	last         decision
-	picks        atomic.Uint64
-	routed       atomic.Uint64
-	failed       atomic.Bool
-	refresh      sync.Mutex
-	observations *observation
-	warmup       *warmupWorker
-	warmupError  string
+	host          authHost
+	fetcher       quotaFetcher
+	cfg           config
+	now           func() time.Time
+	mu            sync.RWMutex
+	states        map[string]accountState
+	listErr       string
+	last          decision
+	picks         atomic.Uint64
+	routed        atomic.Uint64
+	failed        atomic.Bool
+	refresh       sync.Mutex
+	observations  *observation
+	warmup        *warmupWorker
+	warmupError   string
+	resetProvider *resetProvider
+	resetCtx      context.Context
+	resetTickets  map[string]resetTicket
+	resetBusy     map[string]bool
+	resetSlots    chan struct{}
+	quotaWake     chan struct{}
 }
 
 func newEngine(host authHost, fetcher quotaFetcher, cfg config) *engine {
-	return &engine{host: host, fetcher: fetcher, cfg: cfg, now: time.Now, states: make(map[string]accountState), observations: newObservation(time.Now())}
+	return &engine{host: host, fetcher: fetcher, cfg: cfg, now: time.Now, states: make(map[string]accountState), observations: newObservation(time.Now()),
+		resetTickets: make(map[string]resetTicket), resetBusy: make(map[string]bool), resetSlots: make(chan struct{}, 4), quotaWake: make(chan struct{}, 1)}
 }
 
 func (e *engine) run(ctx context.Context) {
@@ -76,6 +84,8 @@ func (e *engine) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			e.refreshQuota(ctx)
+		case <-e.quotaWake:
 			e.refreshQuota(ctx)
 		}
 	}
@@ -157,7 +167,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			continue
 		}
 		previousError := state.LastError
-		refreshIndex, refreshStamp := state.Index, state.Stamp
+		refreshIndex, refreshStamp, resetRefresh := state.Index, state.Stamp, state.resetRefresh
 		snap, err := e.readQuota(ctx, entry.AuthIndex, provider)
 		if ctx.Err() != nil {
 			return
@@ -166,7 +176,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		e.mu.Lock()
 		// The warmup worker may have recorded an outcome during the quota read.
 		state = e.states[entry.ID]
-		if state.Index != refreshIndex || state.Stamp != refreshStamp {
+		if state.Index != refreshIndex || state.Stamp != refreshStamp || state.resetRefresh != resetRefresh {
 			e.mu.Unlock()
 			continue
 		}

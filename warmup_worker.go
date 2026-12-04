@@ -212,7 +212,7 @@ func (e *engine) warmupStillReady(c warmupCandidate) bool {
 	defer e.mu.RUnlock()
 	s, ok := e.states[c.id]
 	now := e.now()
-	if !ok || e.listErr != "" || e.warmupError != "" || s.Index != c.index || s.Stamp != c.stamp ||
+	if !ok || e.listErr != "" || e.warmupError != "" || e.resetBusy[c.key] || s.Index != c.index || s.Stamp != c.stamp ||
 		!warmupAccountReady(s, now, e.cfg) || s.Snapshot.warmupAccountKey != c.key || !s.WarmupCycle.Equal(c.cycle) ||
 		c.anchored != s.warmupCycleAnchored() || c.recovery != s.WarmupRecovery {
 		return false

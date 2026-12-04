@@ -20,6 +20,7 @@ class Element {
   getAttribute(k) { return this.attributes[k] ?? null; }
   focus() { this.focused = true; }
   showModal() { this.open = true; }
+  close() { this.open = false; this.handlers.close?.(); }
   click() { this.handlers.click?.({preventDefault(){}}); }
 }
 async function main() {
@@ -27,7 +28,7 @@ async function main() {
   let requests = [], observations = 0, writes = 0, color = 'dark', nextTimer = 0;
   const timers = new Map();
   const document = { hidden:false,documentElement:new Element(),createElement:tag=>new Element(tag),getElementById:element,addEventListener(type,fn){this[type]=fn;} };
-  const context = { document, URL, Uint8Array, TextEncoder, TextDecoder, atob, AbortController, Date, JSON, console,
+  const context = { document, URL, Uint8Array, TextEncoder, TextDecoder, atob, AbortController, AbortSignal, Date, JSON, console,
     localStorage:{getItem(){return null;},setItem(){writes++;}}, location:{origin:'http://fixture',host:'fixture'},
     MutationObserver:class {observe(){observations++;}}, matchMedia:()=>({get matches(){return color==='dark';},addEventListener(type,fn){document.themeChange=fn;}}),
     setTimeout(fn,delay){timers.set(++nextTimer,{fn,delay});return nextTimer;},
@@ -180,7 +181,35 @@ async function main() {
   document.hidden=false;document.visibilitychange();
   assert.equal(requests.length,9,'returning visible reads immediately');
   assert.equal(element('connection').textContent,'Last read: Not yet · Next attempt: Not scheduled');
-  console.log('PASS monitor: quota bars, shared read timing, inline account warnings, theme, logout race and single-flight refresh');
+  const resetView = {...snapshot, accounts:[
+    {id:'first.json', auth_index:'first', can_check_resets:true, availability:'ready', quota:{...quota, read_at:after(-1), reset_credits_available:1}},
+    {id:'empty.json', auth_index:'empty', can_check_resets:true, availability:'ready', quota:{...quota, read_at:after(-1), reset_credits_available:0}},
+    {id:'unknown.json', auth_index:'unknown', can_check_resets:true, availability:'ready', quota:{...quota, read_at:after(-1)}},
+  ]};
+  const respond = (i, result) => requests[i].resolve({ok:true,status:200,json:async()=>result});
+  respond(8, resetView);await tick();
+  assert.match(list.textContent,/1 reset credit left/);
+  assert.match(list.textContent,/0 reset credits left/);
+  assert.match(list.textContent,/Reset credits not reported/);
+  const reset = () => list.findAll('button').find(b => b.getAttribute('aria-label') === 'Reset limits for first.json');
+  reset().click();
+  assert.match(requests[9].url,/reset-credits\?auth_index=first&observed_at=\d+$/);
+  assert.equal(requests[9].options.method,'GET');
+  respond(9,{code:'ready',available_count:1,ticket:'synthetic-token'});await tick();
+  assert.match(element('reset-message').textContent,/use one credit/);
+  element('reset-close').click();
+  assert.equal(requests.length,10,'Cancel did not consume a credit');
+  assert.equal(reset().focused,true);
+  reset().click();respond(10,{code:'ready',available_count:1,ticket:'fresh-token'});await tick();
+  element('reset-confirm').click();element('reset-confirm').click();
+  assert.equal(requests.length,12,'double click only submits once');
+  assert.equal(requests[11].options.method,'POST');
+  assert.deepEqual(JSON.parse(requests[11].options.body),{ticket:'fresh-token'});
+  respond(11,{code:'outcome_unknown'});await tick();
+  assert.match(element('reset-message').textContent,/Could not confirm the reset/);
+  assert.equal(requests[12].options.method,undefined,'only the monitor is refreshed');
+  assert.equal(requests.length,13);
+  console.log('PASS monitor: quota bars, shared read timing, inline warnings, theme, logout race, and confirmed reset control');
 }
 
 async function routingOrder() {

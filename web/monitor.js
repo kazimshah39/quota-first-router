@@ -2,12 +2,15 @@
 (() => {
  const $ = id => document.getElementById(id);
  const endpoint = '/v0/management/plugins/quota-first-router/monitor';
+ const resetEndpoint = '/v0/management/plugins/quota-first-router/reset-credits';
  const hiddenAbort = Symbol('hidden tab');
  const pluginFrameSuffix = '/plugin-host/v0/resource/plugins/quota-first-router/monitor';
  const consolePath = location.pathname?.endsWith('/api/v1' + pluginFrameSuffix)
   ? location.pathname.slice(0, -pluginFrameSuffix.length) : '';
  let key = '', data = null, timer = null, controller = null, failures = 0, selectedModel = '', manualKey = false, allActivity = false, generation = 0;
- let routing = null, routingReadAt = null;
+ let routing = null, routingReadAt = null, resetAction = null;
+ const hostedMonitor = location.pathname?.endsWith('/api/v1' + pluginFrameSuffix);
+ const resetDialog = $('quota-reset');
  let quotaFilter = 'all';
  const filterNames = {all:'All', available:'Available', exhausted:'Exhausted', free:'Free'};
  const activityLimit = 6;
@@ -58,6 +61,9 @@
  }
  function disconnect(message) {
   generation++; controller?.abort(); key=''; data=null; routing=null; routingReadAt=null; failures=0; selectedModel=''; manualKey=false; allActivity=false;
+  resetAction = null;
+  if (resetDialog.open) resetDialog.close();
+  $('reset-account').textContent = ''; $('reset-message').textContent = '';
   clearTimeout(timer);
   for (const id of ['private','toolbar','signout','health','model-filter','activity-more']) $(id).hidden = true;
   quotaFilter = 'all';
@@ -122,6 +128,73 @@
   }
   catch(error){if(epoch!==generation||document.hidden||current.signal.reason===hiddenAbort)return;failures++;$('connection').className='warning';$('connection').hidden=false;$('connection').textContent=(data?'Displayed data is stale. ':'')+(error.name==='AbortError'?'Monitor request timed out.':error.message)+' Use Refresh to retry.';}
   finally{clearTimeout(timeout);if(controller===current)controller=null;$('refresh').disabled=false;if(current.signal.reason===hiddenAbort&&!document.hidden)load();else schedule();}
+ }
+ const resetCount = n => `${n} reset ${n === 1 ? 'credit' : 'credits'} left`;
+ const resetMessages = {
+  reset: 'Codex reset the limits. Quota will refresh shortly.',
+  already_redeemed: 'This credit was already used. Quota will refresh shortly.',
+  nothing_to_reset: 'Codex says there are no limits to reset right now.',
+  no_credit: 'That reset credit is no longer available.',
+  no_eligible_credit: 'There is no usable reset credit right now.',
+  account_changed: 'This login changed or could not be verified. Refresh and check again.',
+  reset_in_progress: 'A reset is already running for this account.',
+  check_again: 'This confirmation expired. Close this window and check again.',
+  reset_credits_unavailable: 'Could not check reset credits. Close this window and try again.',
+  outcome_unknown: 'Could not confirm the reset. Check your quota and credits before trying again.',
+  try_later: 'Too many checks are open. Try again shortly.'
+ };
+ async function resetRequest(method, index, observed, ticket) {
+  const headers = {};
+  if (!hostedMonitor || manualKey) headers[hostedMonitor ? 'X-Management-Key' : 'Authorization'] = hostedMonitor ? key : 'Bearer ' + key;
+  if (method === 'POST') headers['Content-Type'] = 'application/json';
+  const url = method === 'GET' ? `${resetEndpoint}?auth_index=${encodeURIComponent(index)}&observed_at=${observed}` : resetEndpoint;
+  const r = await fetch(url, {method, headers, body: method === 'POST' ? JSON.stringify({ticket}) : undefined,
+   signal: AbortSignal.timeout(12000), cache:'no-store', credentials:'same-origin', redirect:'error'});
+  if (r.status === 401 || r.status === 403) return {code:'access_rejected'};
+  return r.json();
+ }
+ function showResetResult(text, done = false) {
+  $('reset-message').textContent = text;
+  $('reset-confirm').hidden = true;
+  $('reset-close').disabled = false;
+  $('reset-close').textContent = done ? 'Close' : 'Cancel';
+  if (done) $('reset-close').focus();
+ }
+ async function openReset(a) {
+  if (resetDialog.open) return;
+  const action = resetAction = {index:a.auth_index, ticket:null, pending:false};
+  $('reset-account').textContent = accountTitle(a);
+  showResetResult('Checking available resets…');
+  resetDialog.showModal();
+  try {
+   const result = await resetRequest('GET', action.index, Date.parse(a.quota?.read_at));
+   if (resetAction !== action || !resetDialog.open) return;
+   if (result.code === 'ready' && result.ticket && Number.isSafeInteger(result.available_count)) {
+    action.ticket = result.ticket;
+    const expiry = result.credit_expires_at ? ` It expires ${stamp(result.credit_expires_at)}.` : '';
+    $('reset-message').textContent = `${resetCount(result.available_count)}. This will use one credit to reset this account’s Codex limits.${expiry}`;
+    $('reset-confirm').hidden = false;
+    $('reset-confirm').disabled = false;
+   } else showResetResult(result.code === 'access_rejected' ? 'Management access was rejected.' :
+    resetMessages[result.code] || resetMessages.reset_credits_unavailable, true);
+  } catch {
+   if (resetAction === action && resetDialog.open) showResetResult(resetMessages.reset_credits_unavailable, true);
+  }
+ }
+ async function confirmReset() {
+  const action = resetAction;
+  if (!action?.ticket || action.pending || !resetDialog.open) return;
+  action.pending = true;
+  $('reset-close').disabled = true; $('reset-confirm').disabled = true;
+  $('reset-message').textContent = 'Asking Codex to reset the limits…';
+  let code;
+  try { code = (await resetRequest('POST', action.index, null, action.ticket)).code; }
+  catch { code = 'outcome_unknown'; }
+  if (resetAction !== action || !resetDialog.open) return;
+  action.pending = false;
+  action.ticket = null;
+  showResetResult(code === 'access_rejected' ? 'Management access was rejected.' : resetMessages[code] || resetMessages.outcome_unknown, true);
+  load();
  }
  function quotaReading(q, now, title, stale, idle=false) {
   const reading = node('div', undefined, 'quota-reading');
@@ -243,6 +316,21 @@
   if (!a.quota?.five_hour_absent) quota.append(quotaReading(a.quota?.five_hour, now, '5 hours', stale, a.five_hour_idle === true));
   quota.append(quotaReading(a.quota?.seven_day, now, a.quota?.five_hour_absent ? 'Monthly allowance' : 'Weekly', stale));
   account.append(heading, quota);
+  if (a.can_check_resets || Number.isSafeInteger(a.quota?.reset_credits_available)) {
+   const count = a.quota?.reset_credits_available;
+   const known = Number.isSafeInteger(count) && count >= 0;
+   const row = node('div', undefined, 'reset-line');
+   row.append(node('span', known ? `${resetCount(count)}${stale || a.last_error ? ' · last read' : ''}` : 'Reset credits not reported', 'muted'));
+   if (a.can_check_resets) {
+    const button = node('button', known && count > 0 ? 'Reset limits' : 'Check resets', 'quiet-button');
+    button.type = 'button'; button.dataset.resetIndex = a.auth_index;
+    button.setAttribute('aria-haspopup', 'dialog');
+    button.setAttribute('aria-label', `${button.textContent} for ${accountTitle(a)}`);
+    button.addEventListener('click', () => openReset(a));
+    row.append(button);
+   }
+   account.append(row);
+  }
   const blocking = w => !stale && w.utilization >= 100 && (!w.resets_at || Date.parse(w.resets_at) > now);
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
@@ -394,6 +482,15 @@
   $('help-content').scrollTop = 0;
  });
  help.addEventListener('close',()=>$('open-help').focus());
+ $('reset-confirm').addEventListener('click', confirmReset);
+ $('reset-close').addEventListener('click', () => { if (!resetAction?.pending) resetDialog.close(); });
+ resetDialog.addEventListener('cancel', event => { if (resetAction?.pending) event.preventDefault(); });
+ resetDialog.addEventListener('close', () => {
+  const index = resetAction?.index;
+  resetAction = null;
+  const button = [...$('accounts').querySelectorAll('button')].find(b => b.dataset.resetIndex === index);
+  (button || $('refresh')).focus();
+ });
  $('refresh').addEventListener('click',()=>{routingReadAt=null;load();});
  $('signout').addEventListener('click',()=>{controller?.abort();disconnect('Key forgotten for this page. Connect again to continue.');$('key').focus();});
  $('search').addEventListener('input',render);$('model').addEventListener('change',()=>{selectedModel=$('model').value;render();});

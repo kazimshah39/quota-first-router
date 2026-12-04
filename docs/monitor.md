@@ -1,6 +1,6 @@
 # Routing and health monitor
 
-This read-only page shows cached quota and **scheduler decisions**, not actual served accounts, request success, token/cost analytics or a permanent queue. CPA can retry after a scheduler choice; concurrent traffic replaces the global latest choice. Use host Request Events/Logs for actual outcomes.
+This page shows cached quota and **scheduler decisions**, not actual served accounts, request success, token/cost analytics or a permanent queue. CPA can retry after a scheduler choice; concurrent traffic replaces the global latest choice. Use host Request Events/Logs for actual outcomes.
 
 ## Open and authenticate
 
@@ -42,6 +42,12 @@ Open **How it works** beside **Account quota** for a short guide with examples. 
 Polling incidents show sanitized codes such as `quota_http_503`; `credential_list_failed` means the host roster read failed, and `worker_failed` means the monitoring worker reported a failure. `Recovered` means a later quota/roster read succeeded. These codes do not report inference failures.
 
 **Timer not started** means fresh quota reads showed an idle five-hour window. With warmup on, the router remembers each confirmed reset across restarts. It can send one small request after two fresh checks show the timer is still idle and the account has quota. If weekly quota is empty or normal requests are running, it waits. Different users in one workspace warm up separately. If the router can’t identify the member or finds two logins for the same member, it shows **Warmup skipped · account identity unclear**. An already-idle account with only an old attempt on record can get one catch-up. After an uncertain standard attempt, the router waits at least 10 minutes and retries only if two new readings still show an idle timer. A running timer stops the retry. Only stable quota readings confirm the timer. After an upgrade, **Warmup waiting · previous attempt before upgrade** means an old workspace record is temporarily preventing a repeat request. A confirmed warmup shows the usual countdown, with no extra success message. **Warmup couldn’t confirm timer** does not mean the account is blocked. Warmup sends a real request, uses quota, and does not change normal routing.
+
+## Codex reset credits
+
+The account card shows the available reset count if Codex reported it. **Reset credits not reported** does not mean zero. **Reset limits** (or **Check resets**) reads the latest credit list for that login. Confirm **Use 1 reset credit** to use the available credit that expires first. Cancel does not spend anything.
+
+The action is manual. It does not send a warmup request, buy credits, clear CPA cooldowns, or change the routing order. The plugin rechecks the selected credit and refreshes that account’s quota after the request. If Codex does not confirm the result, check quota and credits before trying again; the plugin does not retry on its own.
 
 ## Refresh and history limits
 

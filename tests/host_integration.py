@@ -4,6 +4,7 @@ Runs in a disposable network-isolated container; no personal credentials.
 import argparse
 import base64
 import concurrent.futures
+import datetime
 import hashlib
 import http.server
 import http.client
@@ -113,6 +114,7 @@ def main():
     parser.add_argument('--library', required=True)
     parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade'], help='Test warmup transport feasibility only')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
+    parser.add_argument('--reset-credits', action='store_true', help='Test manual reset credits using only the synthetic provider')
     args = parser.parse_args()
     if os.environ.get('QFR_ISOLATED') != '1':
         root = Path(__file__).resolve().parents[1]
@@ -127,7 +129,7 @@ def main():
                         '-w', '/project', IMAGE, 'python3', 'tests/host_integration.py',
                         '--cpa', '/cpa', '--library', '/project/' + str(Path(args.library)),
                         *(['--warmup-probe', args.warmup_probe, '--probe-lifecycle', args.probe_lifecycle]
-                          if args.warmup_probe else [])], check=True)
+                          if args.warmup_probe else []), *(['--reset-credits'] if args.reset_credits else [])], check=True)
         return
     accounts = {'a-later': [20, 120], 'b-sooner': [20, 20], 'c-third': [20, 60], 'd-backup': [10, 10]}
     exhausted = set()
@@ -152,13 +154,15 @@ def main():
     targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
     workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
     tokens = {a: 'synthetic-' + a for a in accounts}
-    if warmup_e2e:
+    if warmup_e2e or args.reset_credits:
         tokens = {a: 'e30.' + base64.urlsafe_b64encode(json.dumps({'https://api.openai.com/auth': {
             'chatgpt_account_id': workspace, 'chatgpt_user_id': a}}).encode()).decode().rstrip('=') + '.fixture'
             for a, workspace in workspaces.items()}
     token_accounts = {token: account for account, token in tokens.items()}
     fixture_reset = None
     activated = {}
+    reset_calls = []
+    reset_bank = {'b-sooner': 1}
     free_plans = {'d-backup'} if warmup_e2e else set()
 
     class Fixture(http.server.BaseHTTPRequestHandler):
@@ -184,6 +188,12 @@ def main():
 
         def do_GET(self):
             nonlocal fixture_reset
+            if self.path == '/backend-api/wham/rate-limit-reset-credits' and args.reset_credits:
+                account = self.account()
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                count = reset_bank.get(account, 0)
+                return self.send(200, {'available_count': count, 'credits': [{'id': 'fixture-credit',
+                    'status': 'available', 'reset_type': 'codex_rate_limits', 'expires_at': '2099-01-01T00:00:00Z'}] if count else []})
             if self.path != '/backend-api/wham/usage':
                 errors.append('unexpected quota path ' + self.path)
                 return self.send(404, {})
@@ -205,9 +215,11 @@ def main():
                     'primary_window': {'used_percent': used, 'limit_window_seconds': 18000, 'reset_at': reset},
                     'secondary_window': {'used_percent': 5 if account in targets or account in free_plans else 100,
                                          'limit_window_seconds': 604800, 'reset_after_seconds': 86400}}})
-            return self.send(200, {'plan_type': plan, 'rate_limit': {
+            return self.send(200, {'plan_type': plan,
+                **({'rate_limit_reset_credits': {'available_count': reset_bank.get(account, 0)}} if args.reset_credits else {}),
+                'rate_limit': {
                 'allowed': True,
-                'primary_window': {'used_percent': 100 if account in exhausted else 20,
+                'primary_window': {'used_percent': 100 if account in exhausted else 0 if account in activated else 20,
                                    'limit_window_seconds': 18000,
                                    'reset_at': int(time.time()) + accounts[account][1] * 60},
                 'secondary_window': {'used_percent': 100 if account in weekly else 10,
@@ -221,6 +233,17 @@ def main():
                 quota_error = command.get('quota_error', False)
                 exhausted.clear(); exhausted.update(command.get('exhausted', []))
                 return self.send(200, {'ok':True})
+            if self.path == '/backend-api/wham/rate-limit-reset-credits/consume' and args.reset_credits:
+                account = self.account()
+                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                assert account == 'b-sooner' and self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                assert request['credit_id'] == 'fixture-credit' and len(request['redeem_request_id']) == 36
+                reset_calls.append(account)
+                assert reset_bank[account] == 1
+                reset_bank[account] = 0
+                activated[account] = True
+                exhausted.discard(account)
+                return self.send(200, {'code': 'reset', 'windows_reset': 2})
             if self.path != '/backend-api/codex/responses':
                 errors.append('unexpected request path ' + self.path)
                 return self.send(404, {})
@@ -407,6 +430,33 @@ plugins:
         try:
             wait(ready, 'startup')
             wait(lambda: any(m['id'] == MODEL for m in json.loads(api('/v1/models', management=False))['data']), 'model registration')
+            if args.reset_credits:
+                row = lambda: next(a for a in json.loads(api(BASE + '/monitor'))['accounts'] if a['id'] == 'b-sooner.json')
+                a = row()
+                assert a['can_check_resets'] and a['quota']['reset_credits_available'] == 1, a
+                observed_ms = int(datetime.datetime.fromisoformat(a['quota']['read_at']).timestamp() * 1000)
+                check_path = f"{BASE}/reset-credits?auth_index={a['auth_index']}&observed_at={observed_ms}"
+                try:
+                    api(check_path, management=False)
+                    raise AssertionError('Client key could access reset credits')
+                except urllib.error.HTTPError as exc:
+                    assert exc.code in (401, 403), exc.code
+                checked = json.loads(api(check_path))
+                assert checked['code'] == 'ready' and checked['available_count'] == 1 and reset_calls == [] and messages == [], checked
+                before = len(quota_calls)
+                result = json.loads(api(BASE + '/reset-credits', {'ticket': checked['ticket']}))
+                assert result['code'] == 'reset', result
+                wait(lambda: row()['quota']['reset_credits_available'] == 0, 'updated reset count')
+                assert quota_calls[before:] == ['b-sooner'], quota_calls[before:]
+                try:
+                    api(BASE + '/reset-credits', {'ticket': checked['ticket']})
+                    raise AssertionError('Duplicate reset ticket was accepted')
+                except urllib.error.HTTPError as exc:
+                    assert exc.code == 409 and json.loads(exc.read())['code'] == 'check_again'
+                assert reset_calls == ['b-sooner'] and not errors, (reset_calls, errors)
+                assert message() in accounts
+                print('PASS reset credits: authenticated exact-account read and redeem, one POST, targeted quota refresh, and normal routing', flush=True)
+                return
             if warmup_e2e:
                 def view():
                     return json.loads(api(BASE + '/monitor'))
