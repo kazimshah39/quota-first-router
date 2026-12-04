@@ -24,6 +24,8 @@ type warmupWindowState struct {
 	idleSince     time.Time
 	idlePairStart time.Time
 	activeRead    time.Time
+	correctedAt   time.Time // Fresh sliding readings contradicted a saved future timer.
+	correctedEnd  time.Time // Retained for older readers of the state file.
 }
 
 // observe returns a candidate only after two zero-use observations prove the
@@ -57,6 +59,7 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 			w.activeEnds = ends
 		}
 		w.activeRead = s.ReadAt
+		w.clearCorrection()
 		w.breakIdleEvidence()
 		return time.Time{}
 	}
@@ -85,11 +88,21 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 			w.activeRead = s.ReadAt
 			// A window can be active even when its usage rounds to zero.
 			w.activeEnds = ends
+			w.clearCorrection()
 		}
 		w.sampleRead, w.sampleEnds = s.ReadAt, ends
 	}
 	if w.idleSince.IsZero() {
 		return time.Time{}
+	}
+	if w.activeEnds.After(s.ReadAt) && w.idlePairStart.After(w.activeRead) &&
+		!warmupClose(ends.Sub(w.activeEnds), warmupResetJitter) {
+		// Both fresh readings contradict a still-future fixed deadline.
+		// Keep one marker for the corrected idle episode, not one per poll.
+		w.correctedAt, w.correctedEnd, w.activeEnds = s.ReadAt, w.activeEnds, time.Time{}
+	}
+	if !w.correctedAt.IsZero() {
+		return w.correctedAt
 	}
 	if w.activeEnds.IsZero() {
 		return w.idleSince
@@ -98,6 +111,10 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 		return time.Time{}
 	}
 	return w.activeEnds
+}
+
+func (w *warmupWindowState) clearCorrection() {
+	w.correctedAt, w.correctedEnd = time.Time{}, time.Time{}
 }
 
 // A failed read breaks the two-sample idle proof, not the known active cycle.

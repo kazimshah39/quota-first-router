@@ -77,6 +77,12 @@ func (e *engine) monitor() monitorSnapshot {
 		fresh := a.LastError == "" && a.Snapshot != nil && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))
 		idle := fresh && !a.WarmupWindow.idleSince.IsZero()
 		status := a.WarmupStatus
+		if idle && e.cfg.WarmupEnabled && status == "" && !a.Snapshot.confirmedFree() {
+			status = "awaiting_idle"
+			if e.warmupError != "" {
+				status = "warmup_paused"
+			}
+		}
 		if e.cfg.WarmupEnabled && fresh && a.Snapshot.warmupFiveHourReported && !a.Snapshot.confirmedFree() &&
 			(a.Snapshot.warmupAccountKey == "" || idle && members[a.Snapshot.warmupAccountKey] > 1) {
 			status = warmupIdentityUnclear

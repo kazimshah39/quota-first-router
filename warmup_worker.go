@@ -25,6 +25,7 @@ type warmupCandidate struct {
 	anchored              bool
 	retry                 bool
 	recovery              bool
+	corrected             bool
 }
 
 func openWarmupWorker(cfg config) (*warmupWorker, error) {
@@ -74,7 +75,7 @@ func (w *warmupWorker) run(ctx context.Context, e *engine) {
 			// recorded retry. A confirmed later cycle can start a new attempt.
 			if r, ok := w.ledger.retries[c.key]; ok {
 				if c.anchored && c.cycle.Unix() <= r.Cycle+int64(warmupResetJitter/time.Second) ||
-					!c.anchored && (!r.Closed || e.now().Sub(r.AttemptedAt) < warmupCatchUpAge || w.ledger.cycleRecord(c.key).CatchUpUsed) {
+					!c.anchored && !c.corrected && (!r.Closed || e.now().Sub(r.AttemptedAt) < warmupCatchUpAge || w.ledger.cycleRecord(c.key).CatchUpUsed) {
 					continue
 				}
 			}
@@ -125,25 +126,29 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	}
 	if err != nil {
 		e.deferWarmup(c, "cpa_unavailable")
-		return true, true
+		return false, true
 	}
 	if reason != "" {
 		e.deferWarmup(c, reason)
-		return true, true
+		return reason == "traffic_in_flight", true
 	}
 	if e.picks.Load() != picks {
 		e.deferWarmup(c, "traffic_in_flight")
 		return false, true
 	}
-	if !w.stillReady(e, c, true) {
+	if ctx.Err() != nil || !w.stillReady(e, c, true) {
 		return false, true
 	}
-	claimed, catchUp, upgradeHold := true, false, false
-	if c.retry {
-		upgradeHold, err = w.ledger.claimRetry(c.key, cred.AccountID, e.now())
-	} else {
-		claimed, catchUp, upgradeHold, err = w.ledger.claimAttempt(c, cred.AccountID, e.now())
+	if c.corrected || c.anchored && !c.recovery {
+		// The quota poller can learn a deadline while CPA checks are in
+		// flight. Save that evidence before deciding whether it supersedes
+		// a workspace claim or supports a corrected idle episode.
+		if err := w.saveCycles(e); err != nil {
+			e.pauseWarmup()
+			return false, false
+		}
 	}
+	claimed, catchUp, upgradeHold, undo, err := w.ledger.reserveDispatch(c, cred.AccountID, e.now())
 	if err != nil {
 		e.pauseWarmup()
 		return false, false
@@ -153,7 +158,7 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 		return false, true
 	}
 	if !claimed {
-		if !c.anchored && !w.ledger.cycleRecord(c.key).CatchUpUsed {
+		if c.corrected || !c.anchored && !w.ledger.cycleRecord(c.key).CatchUpUsed {
 			// A recent legacy claim can age into the one-time catch-up.
 			e.deferWarmup(c, "already_attempted")
 		} else {
@@ -161,12 +166,18 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 		}
 		return false, true
 	}
-	if ctx.Err() != nil {
-		return true, true
-	}
-	if e.picks.Load() != picks || !w.stillReady(e, c, false) {
-		e.setWarmupResult(c, "warmup_skipped", false)
-		return true, true
+	trafficChanged := e.picks.Load() != picks
+	if ctx.Err() != nil || trafficChanged || !w.stillReady(e, c, false) {
+		// We have not called the transport, so this is the only path that
+		// may return a saved slot. A crash still leaves the slot consumed.
+		if err := undo(); err != nil {
+			e.pauseWarmup()
+			return false, false
+		}
+		if trafficChanged {
+			e.deferWarmup(c, "traffic_in_flight")
+		}
+		return trafficChanged, true
 	}
 	attemptedAt := e.now()
 	probe, cancel := context.WithTimeout(ctx, warmupProbeTimeout)
@@ -182,7 +193,28 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 		outcome = "checking"
 	}
 	e.setWarmupResult(c, outcome, true)
+	if outcome == "sent" {
+		e.wakeWarmupQuota(c)
+	}
 	return true, true
+}
+
+// Read once after an accepted reply; the normal poller supplies later
+// confirmation samples. Never do a second inference to check a reply.
+func (e *engine) wakeWarmupQuota(c warmupCandidate) {
+	e.mu.Lock()
+	s, ok := e.states[c.id]
+	if !ok || s.Index != c.index || s.Snapshot == nil || s.Snapshot.warmupAccountKey != c.key || s.LastError != "" || s.WarmupStatus != "sent" {
+		e.mu.Unlock()
+		return
+	}
+	s.NextRefresh = time.Time{}
+	e.states[c.id] = s
+	e.mu.Unlock()
+	select {
+	case e.quotaWake <- struct{}{}:
+	default:
+	}
 }
 
 func (e *engine) warmupCandidates() []warmupCandidate {
@@ -195,7 +227,7 @@ func (e *engine) warmupCandidates() []warmupCandidate {
 	now := e.now()
 	for id, s := range e.states {
 		if warmupAccountReady(s, now, e.cfg) {
-			result = append(result, warmupCandidate{id: id, index: s.Index, stamp: s.Stamp, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, anchored: s.warmupCycleAnchored(), recovery: s.WarmupRecovery})
+			result = append(result, warmupCandidate{id: id, index: s.Index, stamp: s.Stamp, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, anchored: s.warmupCycleAnchored(), recovery: s.WarmupRecovery, corrected: s.warmupUsesCorrection()})
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -214,7 +246,7 @@ func (e *engine) warmupStillReady(c warmupCandidate) bool {
 	now := e.now()
 	if !ok || e.listErr != "" || e.warmupError != "" || e.resetBusy[c.key] || s.Index != c.index || s.Stamp != c.stamp ||
 		!warmupAccountReady(s, now, e.cfg) || s.Snapshot.warmupAccountKey != c.key || !s.WarmupCycle.Equal(c.cycle) ||
-		c.anchored != s.warmupCycleAnchored() || c.recovery != s.WarmupRecovery {
+		c.anchored != s.warmupCycleAnchored() || c.recovery != s.WarmupRecovery || c.corrected != s.warmupUsesCorrection() {
 		return false
 	}
 	for id, other := range e.states {
@@ -223,6 +255,10 @@ func (e *engine) warmupStillReady(c warmupCandidate) bool {
 		}
 	}
 	return true
+}
+
+func (s accountState) warmupUsesCorrection() bool {
+	return !s.WarmupWindow.correctedAt.IsZero() && s.WarmupCycle.Equal(s.WarmupWindow.correctedAt)
 }
 
 func (s accountState) warmupCycleAnchored() bool {
@@ -244,10 +280,14 @@ func (e *engine) deferWarmup(c warmupCandidate, status string) {
 	if !ok || s.Index != c.index || s.Stamp != c.stamp || (!c.retry && !s.WarmupCycle.Equal(c.cycle)) {
 		return
 	}
-	if !c.retry || status == warmupIdentityUnclear || status == warmupUpgradeWaiting {
+	if !c.retry || status == warmupIdentityUnclear || status == warmupUpgradeWaiting || status == "traffic_in_flight" {
 		s.WarmupStatus = status
 	}
-	s.WarmupRetryAt = e.now().Add(time.Minute)
+	delay := time.Minute
+	if status == "traffic_in_flight" {
+		delay = warmupSendGap
+	}
+	s.WarmupRetryAt = e.now().Add(delay)
 	e.states[c.id] = s
 }
 
@@ -273,6 +313,8 @@ func (s *accountState) carryWarmupAcrossCredentialWrite(previous accountState) {
 	// completed/uncertain send. A fresh quota read must match this account key.
 	s.WarmupWindow.key = previous.WarmupWindow.key
 	s.WarmupWindow.activeRead = previous.WarmupWindow.activeRead
+	s.WarmupWindow.correctedAt = previous.WarmupWindow.correctedAt
+	s.WarmupWindow.correctedEnd = previous.WarmupWindow.correctedEnd
 	s.WarmupWindow.activeEnds = previous.WarmupWindow.activeEnds
 	s.WarmupWeekly.blockedUntil = previous.WarmupWeekly.blockedUntil
 	s.WarmupHandled = previous.WarmupHandled
@@ -307,7 +349,7 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 	s.WarmupCycle = s.WarmupWindow.observe(snap, now, maxAge)
 	s.WarmupWeekly.observe(snap, now, maxAge, cfg.WarmupModel)
 	s.WarmupRecovery = false
-	if s.WarmupWindow.activeEnds.IsZero() && s.WarmupWeekly.waiting(now) && !s.WarmupWindow.activeRead.After(s.WarmupWeekly.blockedUntil) {
+	if s.WarmupWindow.activeEnds.IsZero() && s.WarmupWindow.correctedAt.IsZero() && s.WarmupWeekly.waiting(now) && !s.WarmupWindow.activeRead.After(s.WarmupWeekly.blockedUntil) {
 		s.WarmupCycle = s.WarmupWeekly.cycle(s.WarmupWindow, now)
 		s.WarmupRecovery = !s.WarmupCycle.IsZero()
 	}
@@ -361,6 +403,7 @@ func (s *accountState) observeWarmupWithLedger(snap quotaSnapshot, now time.Time
 		// A tiny probe can round to zero utilization. Two stable absolute
 		// observations after dispatch distinguish it from a sliding idle timer.
 		s.WarmupWindow.activeEnds, s.WarmupWindow.activeRead = end, snap.ReadAt
+		s.WarmupWindow.clearCorrection()
 		s.WarmupWindow.breakIdleEvidence()
 		s.WarmupStatus = "confirmed"
 	} else {

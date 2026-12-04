@@ -136,7 +136,8 @@ func (w *warmupWorker) retryCandidates(e *engine) ([]warmupCandidate, error) {
 			}
 			continue
 		}
-		if s.WarmupStatus != "confirmed" && s.WarmupStatus != warmupIdentityUnclear {
+		if s.WarmupStatus != "confirmed" && s.WarmupStatus != warmupIdentityUnclear &&
+			s.WarmupStatus != "traffic_in_flight" && s.WarmupStatus != warmupUpgradeWaiting {
 			s.WarmupStatus = "checking"
 			e.states[id] = s
 		}
@@ -168,7 +169,7 @@ func (w *warmupWorker) stillReady(e *engine, c warmupCandidate, beforeClaim bool
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	s, ok := e.states[c.id]
-	if !ok || e.listErr != "" || e.warmupError != "" || s.Index != c.index || s.Stamp != c.stamp ||
+	if !ok || e.listErr != "" || e.warmupError != "" || e.resetBusy[c.key] || s.Index != c.index || s.Stamp != c.stamp ||
 		!s.warmupRetryReady(c.key, r, e.now(), e.cfg) {
 		return false
 	}

@@ -112,7 +112,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cpa', required=True)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade'], help='Test warmup transport feasibility only')
+    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade', 'timer-correction'], help='Test warmup transport feasibility only')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
     parser.add_argument('--reset-credits', action='store_true', help='Test manual reset credits using only the synthetic provider')
     args = parser.parse_args()
@@ -147,9 +147,10 @@ def main():
     probe_release = threading.Event()
     probe_disconnected = threading.Event()
     upgrade = args.warmup_probe == 'upgrade'
-    warmup_e2e = upgrade or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
+    correction = args.warmup_probe == 'timer-correction'
+    warmup_e2e = upgrade or correction or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
     safe_failure = args.warmup_probe == 'safe-failure'
-    already_idle = upgrade or args.warmup_probe in ('idle-feature', 'safe-failure')
+    already_idle = upgrade or correction or args.warmup_probe in ('idle-feature', 'safe-failure')
     member_pair = upgrade or args.warmup_probe == 'feature'
     targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
     workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
@@ -159,6 +160,8 @@ def main():
             'chatgpt_account_id': workspace, 'chatgpt_user_id': a}}).encode()).decode().rstrip('=') + '.fixture'
             for a, workspace in workspaces.items()}
     token_accounts = {token: account for account, token in tokens.items()}
+    corrected_member = hashlib.sha256(b'codex-member\0b-sooner\0b-sooner').hexdigest()
+    corrected_workspace = hashlib.sha256(b'codex\0b-sooner').hexdigest()
     fixture_reset = None
     activated = {}
     reset_calls = []
@@ -311,7 +314,12 @@ def main():
         if warmup_e2e:
             warmup_state.mkdir(mode=0o700)
             old_claim = {'81c651f716984e4097d10de619248be434969b74344295e830ad9c93e1ba9d2a': int(time.time()) - 7 * 3600} if upgrade else {}
-            for filename, value in {'warmup-attempts.lock': '', 'warmup-attempts.json': json.dumps(old_claim), 'cpa-management.key': 'synthetic-management-key'}.items():
+            saved = {}
+            if correction:
+                now = int(time.time())
+                old_claim = {corrected_workspace: now - 24 * 3600, corrected_member: now - 120}
+                saved['warmup-cycles.json'] = json.dumps({corrected_member: {'active_end': now + 10800, 'active_read': now - 60}})
+            for filename, value in {'warmup-attempts.lock': '', 'warmup-attempts.json': json.dumps(old_claim), 'cpa-management.key': 'synthetic-management-key', **saved}.items():
                 f = warmup_state / filename
                 f.touch(mode=0o600)
                 f.write_text(value)
@@ -517,6 +525,9 @@ plugins:
                 assert all(outcome().get(x + '.json') == 'quota_blocked' for x in exhausted_targets), outcome()
                 state = json.loads((warmup_state/'warmup-attempts.json').read_bytes())
                 expected_keys = {hashlib.sha256(f'codex-member\0{workspaces[a]}\0{a}'.encode()).hexdigest() for a in targets}
+                if correction:
+                    assert state.pop(corrected_workspace) == old_claim[corrected_workspace], state
+                    assert not (warmup_state/'warmup-upgrade.json').exists(), 'legacy hold blocked newer member evidence'
                 assert set(state) == expected_keys, state
                 assert all((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset
                            for claim in state.values()), state
@@ -530,7 +541,7 @@ plugins:
                 api(BASE + '/config', {'warmup_after_reset':False}, 'PATCH')
                 wait(lambda: not any(outcome().values()), 'warmup disabled and status cleared')
                 assert sorted(messages) == sorted(targets), messages
-                scenario = 'two members of one Team workspace' if member_pair else 'one already-idle Team member'
+                scenario = 'corrected saved timer' if correction else 'two members of one Team workspace' if member_pair else 'one already-idle Team member'
                 print(f'PASS warmup: {scenario}, one uncapped request and durable claim per member, no reported balance, exhausted and Free skipped, confirmed timers', flush=True)
                 return
             if args.warmup_probe == 'verify':

@@ -58,6 +58,26 @@ func (l *warmupLedger) workspaceUpgradeHold(entries map[string]int64, workspace 
 	return true, hold, err
 }
 
+// Only bypass the old workspace hold when the member has its own newer
+// claim and a fixed five-hour timer observed after that claim, followed by
+// a natural reset or fresh proof that the fixed timer has become idle. An
+// unproven idle episode or weekly-only rollover is not enough.
+func (l *warmupLedger) newerMemberCycle(c warmupCandidate, entries map[string]int64, workspace string) bool {
+	if c.recovery || (!c.anchored && !c.corrected) {
+		return false
+	}
+	legacy, exists := entries[warmupWorkspaceKey(workspace)]
+	member := entries[c.key]
+	r := l.cycleRecord(c.key)
+	if !exists || member <= legacy+int64(warmupResetJitter/time.Second) || r.ActiveRead <= member+int64(warmupResetGrace/time.Second) {
+		return false
+	}
+	if c.corrected {
+		return r.CorrectedAt == c.cycle.Unix() && r.ActiveRead < r.CorrectedAt
+	}
+	return r.CorrectedAt == 0 && r.ActiveEnd == c.cycle.Unix()
+}
+
 // A legacy claim stores a cycle marker, not the time the request was sent.
 // In particular, an unanchored marker can be much older than the dispatch.
 // Wait a full window from first sight of that claim, across reloads, without
