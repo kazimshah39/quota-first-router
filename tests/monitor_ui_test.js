@@ -27,7 +27,7 @@ async function main() {
   const ids = new Map(); const element = id => { if (!ids.has(id)) ids.set(id,new Element()); return ids.get(id); };
   let requests = [], observations = 0, writes = 0, color = 'dark', nextTimer = 0;
   const timers = new Map();
-  const document = { hidden:false,documentElement:new Element(),createElement:tag=>new Element(tag),getElementById:element,addEventListener(type,fn){this[type]=fn;} };
+  const document = { hidden:false,documentElement:new Element(),createElement:tag=>new Element(tag),createElementNS:(_,tag)=>new Element(tag),getElementById:element,addEventListener(type,fn){this[type]=fn;} };
   const context = { document, URL, Uint8Array, TextEncoder, TextDecoder, atob, AbortController, AbortSignal, Date, JSON, console,
     localStorage:{getItem(){return null;},setItem(){writes++;}}, location:{origin:'http://fixture',host:'fixture'},
     MutationObserver:class {observe(){observations++;}}, matchMedia:()=>({get matches(){return color==='dark';},addEventListener(type,fn){document.themeChange=fn;}}),
@@ -188,10 +188,12 @@ async function main() {
   ]};
   const respond = (i, result) => requests[i].resolve({ok:true,status:200,json:async()=>result});
   respond(8, resetView);await tick();
-  assert.match(list.textContent,/1 reset credit left/);
-  assert.match(list.textContent,/0 reset credits left/);
-  assert.match(list.textContent,/Reset credits not reported/);
-  const reset = () => list.findAll('button').find(b => b.getAttribute('aria-label') === 'Reset limits for first.json');
+  const badges = list.findAll('button').filter(b => b.className === 'reset-badge');
+  assert.deepEqual(badges.map(b=>b.textContent).sort(), ['0','1','?']);
+  assert.ok(cards().every(card=>card.children[0].findAll('.reset-badge').length === 1),'reset count sits in the card header');
+  assert.equal(list.findAll('.reset-line').length,0,'no extra footer');
+  assert.ok(badges.some(b=>b.getAttribute('aria-label').includes('Reset credits not reported')));
+  const reset = () => list.findAll('button').find(b => b.getAttribute('aria-label') === 'Reset limits for first.json · 1 reset credit left');
   reset().click();
   assert.match(requests[9].url,/reset-credits\?auth_index=first&observed_at=\d+$/);
   assert.equal(requests[9].options.method,'GET');

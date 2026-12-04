@@ -45,7 +45,7 @@ Polling incidents show sanitized codes such as `quota_http_503`; `credential_lis
 
 ## Codex reset credits
 
-The account card shows the available reset count if Codex reported it. **Reset credits not reported** does not mean zero. **Reset limits** (or **Check resets**) reads the latest credit list for that login. Confirm **Use 1 reset credit** to use the available credit that expires first. Cancel does not spend anything.
+The reset icon at the top of each eligible account card shows the available count: **0** means none were reported as available; **?** means the count was not reported. Select the icon to check the latest credits for that login. For example, if it shows **2**, open the dialog and confirm **Use 1 reset credit** to use the one that expires first. Cancel does not spend anything.
 
 The action is manual. It does not send a warmup request, buy credits, clear CPA cooldowns, or change the routing order. The plugin rechecks the selected credit and refreshes that account’s quota after the request. If Codex does not confirm the result, check quota and credits before trying again; the plugin does not retry on its own.
 

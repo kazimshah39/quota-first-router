@@ -107,7 +107,11 @@ button:disabled { opacity: .55; cursor: wait; }
 .quota-bar::-moz-progress-bar { background: var(--fill); border-radius: 2px; }
 .quota-caption { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .detail { color: var(--muted); }
-.reset-line { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; justify-content: space-between; border-top: 1px solid var(--line); margin-top: 7px; padding-top: 4px; font-size: 12px; }
+.reset-badge { display: inline-flex; flex: none; align-items: center; justify-content: center; gap: 4px; min-width: 36px; min-height: 28px; padding: 2px 5px; border: 1px solid var(--line); border-radius: 7px; color: var(--muted); background: transparent; font: 600 11px/1 var(--numbers); }
+.reset-badge svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.reset-badge[data-available="true"] { color: var(--selected-ink); background: var(--selected); }
+button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selected-ink); }
+@media (pointer: coarse) { button.reset-badge { min-width: 44px; min-height: 36px; } }
 .reset-dialog { width: min(440px, calc(100% - 32px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
 .reset-dialog::backdrop { background: rgb(0 0 0 / .45); }
 .reset-dialog p { margin: 8px 0; }

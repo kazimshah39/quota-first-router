@@ -281,6 +281,32 @@
    return [{title, priority, accounts: group.map(item => item.account)}];
   });
  }
+ function resetBadge(a, stale) {
+  const count = a.quota?.reset_credits_available;
+  const known = Number.isSafeInteger(count) && count >= 0;
+  if (!a.can_check_resets && !known) return null;
+  const action = known && count > 0 ? 'Reset limits' : 'Check resets';
+  const summary = known ? `${resetCount(count)}${stale || a.last_error ? ' · last read' : ''}` : 'Reset credits not reported';
+  const badge = node(a.can_check_resets ? 'button' : 'span', undefined, 'reset-badge');
+  badge.title = a.can_check_resets ? `${action} · ${summary}` : summary;
+  badge.setAttribute('aria-label', a.can_check_resets ? `${action} for ${accountTitle(a)} · ${summary}` : summary);
+  badge.dataset.available = String(known && count > 0 && !stale && !a.last_error);
+  if (a.can_check_resets) {
+   badge.type = 'button'; badge.dataset.resetIndex = a.auth_index;
+   badge.setAttribute('aria-haspopup', 'dialog');
+   badge.addEventListener('click', () => openReset(a));
+  }
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', 'M3 4v5h5 M3.8 9a8 8 0 1 1 .8 8');
+  svg.append(path);
+  const number = node('span', known ? count : '?');
+  number.setAttribute('aria-hidden', 'true');
+  badge.append(svg, number);
+  return badge;
+ }
  function renderAccount(a, note, record, now) {
   const account = node('article', undefined, 'account');
   account.dataset.accountId = a.id;
@@ -310,27 +336,14 @@
    warning.setAttribute('aria-label', warning.title);
    markers.append(warning);
   }
+  const stale = ['stale', 'reset_pending_refresh'].includes(a.availability);
+  const resets = resetBadge(a, stale);
+  if (resets) markers.append(resets);
   if (markers.children.length) heading.append(markers);
   const quota = node('div', undefined, 'quota-grid');
-  const stale = ['stale', 'reset_pending_refresh'].includes(a.availability);
   if (!a.quota?.five_hour_absent) quota.append(quotaReading(a.quota?.five_hour, now, '5 hours', stale, a.five_hour_idle === true));
   quota.append(quotaReading(a.quota?.seven_day, now, a.quota?.five_hour_absent ? 'Monthly allowance' : 'Weekly', stale));
   account.append(heading, quota);
-  if (a.can_check_resets || Number.isSafeInteger(a.quota?.reset_credits_available)) {
-   const count = a.quota?.reset_credits_available;
-   const known = Number.isSafeInteger(count) && count >= 0;
-   const row = node('div', undefined, 'reset-line');
-   row.append(node('span', known ? `${resetCount(count)}${stale || a.last_error ? ' · last read' : ''}` : 'Reset credits not reported', 'muted'));
-   if (a.can_check_resets) {
-    const button = node('button', known && count > 0 ? 'Reset limits' : 'Check resets', 'quiet-button');
-    button.type = 'button'; button.dataset.resetIndex = a.auth_index;
-    button.setAttribute('aria-haspopup', 'dialog');
-    button.setAttribute('aria-label', `${button.textContent} for ${accountTitle(a)}`);
-    button.addEventListener('click', () => openReset(a));
-    row.append(button);
-   }
-   account.append(row);
-  }
   const blocking = w => !stale && w.utilization >= 100 && (!w.resets_at || Date.parse(w.resets_at) > now);
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
