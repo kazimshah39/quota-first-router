@@ -362,7 +362,7 @@
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
   if (a.last_error) account.append(node('p', 'Quota check failed: ' + a.last_error, 'account-notice bad'));
   const idleReason = a.five_hour_idle && !stale ? {
-   awaiting_idle: 'Warmup waiting · fresh quota check', pending: 'Warmup queued', quota_blocked: 'Warmup waiting · quota unavailable',
+   awaiting_idle: 'Warmup waiting · fresh quota check', pending: 'Warmup queued', quota_blocked: exhausted ? '' : 'Warmup waiting · quota unavailable',
    traffic_in_flight: 'Warmup waiting · normal requests running', already_attempted: 'No warmup attempt left for this window',
    warmup_paused: 'Automatic warmup is paused',
    upgrade_wait: 'Warmup waiting · previous attempt before upgrade',
