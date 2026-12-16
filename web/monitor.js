@@ -24,7 +24,7 @@
  function empty(el,text){el.replaceChildren(node('p',text,'muted'));}
  const stamp = value => value && !String(value).startsWith('0001') ? new Date(value).toLocaleString() : 'Not yet';
  function countdown(value, now) {
-  const diff = Date.parse(value) - now;
+  const diff = timestamp(value) - now;
   if (!Number.isFinite(diff)) return 'Reset unknown';
   if (diff <= 0) return 'Waiting for reset check';
   const minutes = Math.ceil(diff / 60000);
@@ -260,12 +260,16 @@
  }
  function quotaReading(q, now, title, stale, idle=false) {
   const reading = node('div', undefined, 'quota-reading');
-  reading.append(node('span', title, 'quota-name'));
+  const meta = node('div', undefined, 'quota-meta');
+  const name = node('span', title, 'quota-name');
+  name.setAttribute('aria-hidden', 'true');
+  meta.append(name);
   if (!Number.isFinite(q?.utilization)) {
-   const missing = node('span', 'Not reported', 'quota-missing');
+   const missing = node('span', 'Not reported');
    missing.setAttribute('role', 'note');
    missing.setAttribute('aria-label', title + ' quota not reported');
-   reading.append(missing);
+   meta.append(missing);
+   reading.append(meta);
    return reading;
   }
   const remaining = Math.min(100, Math.max(0, 100 - q.utilization));
@@ -280,15 +284,18 @@
   bar.dataset.tone = stale ? 'cached' : remaining >= 70 ? 'good' : remaining >= 25 ? 'low' : 'critical';
   bar.setAttribute('aria-label', `${title} quota remaining`);
   bar.setAttribute('aria-valuetext', stale ? `${text} at last check (stale)` : text);
-  const reset = node('span', idle && !stale ? 'Timer not started' : countdown(q.resets_at, now), 'quota-caption');
-  if ((!idle || stale) && Number.isFinite(Date.parse(q.resets_at))) {
-   reset.title = 'Reset: ' + stamp(q.resets_at);
-   if (Date.parse(q.resets_at) > now) {
-    reset.setAttribute('role','timer');
-    reset.setAttribute('aria-label', title + ' resets in ' + reset.textContent);
-   }
+  const resetAt = timestamp(q.resets_at);
+  const isIdle = idle && !stale;
+  const timeLeft = isIdle ? 'Timer not started' : countdown(q.resets_at, now);
+  const running = !isIdle && resetAt > now;
+  const reset = node('span', running ? 'Resets in ' + timeLeft : timeLeft, 'quota-caption');
+  if (!isIdle && Number.isFinite(resetAt)) reset.title = 'Reset: ' + stamp(q.resets_at);
+  if (running) {
+   reset.setAttribute('role', 'timer');
+   reset.setAttribute('aria-label', title + ' resets in ' + timeLeft);
   }
-  reading.append(value, bar, reset);
+  meta.append(reset);
+  reading.append(bar, value, meta);
   return reading;
  }
  const displayEmail = email => email.replace(/@googlemail\.com$/i, '@gmail.com');

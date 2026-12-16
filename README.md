@@ -1,6 +1,6 @@
 # Quota First Router
 
-A Codex OAuth scheduler plugin for **CLIProxyAPI**. This development preview uses the [matched 8.1.13 host](host/README.md). By default it preserves your account tiers and uses the account whose **five-hour quota resets soonest within the highest usable tier**.
+A Codex OAuth scheduler plugin for **CLIProxyAPI**. Base routing and the monitor work with stock CPA 8.1.0. Manual priority, early refill recovery and warmup need the [matched 8.1.13 host](host/README.md). By default it preserves your account tiers and uses the account whose **five-hour quota resets soonest within the highest usable tier**.
 
 ## Example
 

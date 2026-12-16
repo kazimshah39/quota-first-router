@@ -61,7 +61,7 @@ async function main() {
     assert.match(source, /matching CPA build.*loopback.*warmup_cpa_url.*warmup_state_dir/);
     assert.match(source, /Manual priority[\s\S]*router-wide[\s\S]*Resume automatic/);
     assert.match(source, /pinned by the caller/);
-    assert.match(source, /5h quota left[\s\S]*Weekly left[\s\S]*Resets in/);
+    assert.match(source, /5h quota left[\s\S]*Weekly left[\s\S]*Below each bar,[^\n]*Resets in 22m/);
     assert.match(source, /Waiting for timer to start/);
     assert.match(source, /Temporarily falling back/);
     assert.match(source, /unsupported model[\s\S]*without clearing the preference/);
@@ -124,8 +124,11 @@ async function main() {
   assert.match(list.textContent,/Warmup waiting · this account is busy/);
   assert.match(cards()[3].textContent,/Warmup skipped · account identity unclear/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');
-  assert.match(list.textContent,/2h 11m/);
-  assert.match(list.textContent,/2d 4h/);
+  const timersShown = list.findAll('.quota-caption').filter(c=>c.getAttribute('role')==='timer');
+  assert.deepEqual(timersShown.map(c=>[c.textContent,c.getAttribute('aria-label')]),[
+    ['Resets in 2h 11m','5 hours resets in 2h 11m'],
+    ['Resets in 2d 4h','Weekly resets in 2d 4h'],
+  ]);
   assert.match(cards()[2].textContent,/Reset passed; waiting for fresh quota/);
   assert.equal(element('filter-available').getAttribute('aria-label'),'Available (1)','only the monthly account is available; the elapsed model limit awaits evidence');
   assert.equal(element('model-filter').hidden,true);

@@ -1,5 +1,9 @@
 # Release status
 
+## v0.2.3 — prepared
+
+- [Release notes](releases/0.2.3.md): Earliest reset routing, Manual priority, early refill recovery, simplified warmup and a compact tiered monitor. Publication evidence will be recorded after the immutable release passes verification.
+
 ## v0.2.2 — published, six native targets and official store verified
 
 - [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.2.2) and [release notes](releases/0.2.2.md). The release adds optional weekly reset priority and updates the monitor help. The feature is off by default.
