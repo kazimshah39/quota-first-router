@@ -108,6 +108,10 @@ func (h *nativeHost) call(method string, request any, result any) error {
 	return nil
 }
 
+func (h *nativeHost) log(fields map[string]string) {
+	_ = h.call(pluginabi.MethodHostLog, fields, &struct{}{})
+}
+
 func (h *nativeHost) List() ([]pluginapi.HostAuthFileEntry, error) {
 	var result struct {
 		Files []pluginapi.HostAuthFileEntry `json:"files"`

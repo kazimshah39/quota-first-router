@@ -12,100 +12,75 @@ import (
 	"time"
 )
 
-func TestWarmupCorrectsSavedTimerAndDoesNotReplay(t *testing.T) {
-	dir := provisionWarmupState(t)
-	l, err := openWarmupLedger(dir)
+func TestWarmupSlidingEvidenceSupersedesSavedTimer(t *testing.T) {
+	l, err := openWarmupLedger(provisionWarmupState(t))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
-		if l != nil {
-			l.close()
-		}
-	}()
-	cfg := config{WarmupEnabled: true, WarmupModel: "gpt-test", MaxAge: 5 * time.Minute}
-	e := newEngine(nil, nil, cfg)
-	w := &warmupWorker{ledger: l}
+	defer l.close()
+	cfg := config{MaxAge: 5 * time.Minute, WarmupModel: "gpt-test"}
 	start := time.Unix(2_000_000_000, 0)
 	end := start.Add(3 * time.Hour)
-	last := start.Add(-time.Minute)
-	old := start.Add(-24 * time.Hour)
-	ws := "synthetic-account"
-	key := warmupMemberKey(ws, "test-user")
-	for k, at := range map[string]time.Time{key: last, warmupWorkspaceKey(ws): old} {
-		if ok, err := l.claim(k, at, at, false); !ok || err != nil {
-			t.Fatalf("seed attempt: %t %v", ok, err)
-		}
-	}
-	if err := l.writeCycles(map[string]warmupCycleRecord{key: {ActiveEnd: end.Unix(), ActiveRead: start.Unix()}}); err != nil {
+	key := warmupMemberKey("synthetic-account", "test-user")
+	if err := l.put(key, warmupRecord{ActiveRead: start.Unix(), ActiveEnd: end.Unix()}); err != nil {
 		t.Fatal(err)
 	}
-	now := start
-	e.now = func() time.Time { return now }
-	observe := func(at, reset time.Time, used float64) {
-		t.Helper()
-		now = at
-		q := warmupSnapshot(at, reset, used)
-		s := e.states["a.json"]
-		s.Index, s.Stamp, s.Snapshot = "a", "stable", &q
+	var s accountState
+	for i := 1; i <= 4; i++ {
+		at := start.Add(time.Duration(i) * time.Minute)
+		if i > 2 {
+			end = at.Add(warmupWindow)
+		}
+		q := warmupSnapshot(at, end, 0)
+		s.Snapshot = &q
 		s.observeWarmupWithLedger(q, at, cfg, l)
-		e.states["a.json"] = s
-		if err := w.saveCycles(e); err != nil {
-			t.Fatal(err)
+		if warmupAccountReady(s, at, cfg) != (i == 4) {
+			t.Fatalf("wrong eligibility on sample %d", i)
 		}
-	}
-	reload := func() {
-		t.Helper()
-		l.close()
-		l, err = openWarmupLedger(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		w.ledger = l
-		clear(e.states)
-	}
-	idle := func(at time.Time) { observe(at, at.Add(warmupWindow), 0) }
-	noCandidate := func() {
-		t.Helper()
-		if len(e.warmupCandidates()) != 0 {
-			t.Fatal("candidate without two fresh idle reads")
-		}
-	}
-	get := func(at time.Time) warmupCandidate {
-		t.Helper()
-		cs := e.warmupCandidates()
-		if len(cs) != 1 || !cs[0].corrected || !cs[0].cycle.Equal(at) {
-			t.Fatalf("wanted one corrected candidate at %v, got %+v", at, cs)
-		}
-		return cs[0]
-	}
-	observe(start.Add(time.Minute), end, 0)
-	observe(start.Add(2*time.Minute), end, 0)
-	noCandidate() // A fixed zero-use timer is still running.
-	idle(start.Add(3 * time.Minute))
-	noCandidate()
-	corrected := start.Add(4 * time.Minute)
-	idle(corrected)
-	get(corrected)
-	reload()
-	idle(start.Add(5 * time.Minute))
-	noCandidate() // Saved correction is not itself current idle proof.
-	idle(start.Add(6 * time.Minute))
-	c := get(corrected)
-	if sent, noRetry, hold, _, err := l.reserveDispatch(c, ws, now); !sent || !noRetry || hold || err != nil {
-		t.Fatalf("correction blocked: %t %t %t %v", sent, noRetry, hold, err)
-	}
-	reload()
-	idle(start.Add(7 * time.Minute))
-	idle(start.Add(8 * time.Minute))
-	c = get(corrected)
-	if claim, _, _, _, err := l.reserveDispatch(c, ws, now); claim || err != nil {
-		t.Fatalf("corrected episode replayed: %t %v", claim, err)
 	}
 }
 
-func TestWarmupUsesShortQuietGapAndReturnsUnsentSlot(t *testing.T) {
+func TestWarmupPersistentCheckNotice(t *testing.T) {
+	cfg := config{WarmupEnabled: true, MaxAge: 5 * time.Minute, WarmupModel: "gpt-test"}
+	e := newEngine(nil, nil, cfg)
+	now := testNow
+	e.now = func() time.Time { return now }
+	observe := func(used float64) warmupCandidate {
+		now = now.Add(time.Minute)
+		s := e.states["a"]
+		q := warmupSnapshot(now, now.Add(warmupWindow), used)
+		s.Snapshot = &q
+		s.observeWarmup(q, now, cfg)
+		e.states["a"] = s
+		return warmupCandidate{id: "a", key: q.warmupAccountKey, cycle: s.WarmupCycle}
+	}
+	observe(0)
+	for i := 1; i <= 3; i++ {
+		c := observe(0)
+		e.deferWarmup(c, "cpa_unavailable")
+		if got := e.monitor().Accounts[0].WarmupStatus; (got == "cpa_unavailable") != (i == 3) {
+			t.Fatalf("after %d failed checks: %q", i, got)
+		}
+	}
+	c := observe(0)
+	if e.monitor().Accounts[0].WarmupStatus != "cpa_unavailable" {
+		t.Fatal("routine quota read hid persistent check failure")
+	}
+	e.deferWarmup(c, "traffic_in_flight")
+	e.deferWarmup(observe(0), "cpa_unavailable")
+	if e.monitor().Accounts[0].WarmupStatus == "cpa_unavailable" {
+		t.Fatal("valid busy reply did not reset consecutive failures")
+	}
+	observe(1)
+	if s := e.states["a"]; s.warmupCheckFailures != 0 || s.WarmupStatus != "" {
+		t.Fatal("active timer retained stale check failure")
+	}
+}
+
+func TestWarmupWaitsForItsAccountAndRequiresHandoff(t *testing.T) {
 	var pings atomic.Int32
+	var missingHandoff atomic.Bool
+	missingHandoff.Store(true)
 	busy := atomic.Bool{}
 	busy.Store(true)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,12 +89,12 @@ func TestWarmupUsesShortQuietGapAndReturnsUnsentSlot(t *testing.T) {
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupInFlight:
-			if busy.Load() {
-				io.WriteString(w, `{"in_flight":1}`)
-			} else {
-				io.WriteString(w, `{"in_flight":0}`)
+		case warmupPriorityPath:
+			if missingHandoff.Load() {
+				http.NotFound(w, r)
+				return
 			}
+			testWarmupHandoff(t, w, r, busy.Load())
 		case "/probe":
 			pings.Add(1)
 			io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
@@ -143,7 +118,18 @@ func TestWarmupUsesShortQuietGapAndReturnsUnsentSlot(t *testing.T) {
 	defer w.ledger.close()
 	defer w.cpa.client.CloseIdleConnections()
 	w.probe.endpoint = server.URL + "/probe"
-	c := e.warmupCandidates()[0]
+	c := w.candidates(e)[0]
+	w.process(context.Background(), e, c)
+	if got := e.states[c.id]; got.WarmupStatus != "cpa_unavailable" || pings.Load() != 0 {
+		t.Fatal("worker attempted warmup without the host handoff")
+	}
+	missingHandoff.Store(false)
+	now = base.Add(time.Minute)
+	q.ReadAt = now
+	c.first = base
+	state := e.states[c.id]
+	state.WarmupWindow.idlePairStart = base
+	e.states[c.id] = state
 	w.process(context.Background(), e, c)
 	if got := e.states[c.id]; got.WarmupStatus != "traffic_in_flight" || got.WarmupRetryAt.Sub(now) != warmupSendGap || pings.Load() != 0 {
 		t.Fatalf("wrong busy deferral: %s %v", got.WarmupStatus, got.WarmupRetryAt)
@@ -152,8 +138,8 @@ func TestWarmupUsesShortQuietGapAndReturnsUnsentSlot(t *testing.T) {
 		t.Fatalf("busy period consumed a slot: %v %v", claims, err)
 	}
 	busy.Store(false)
-	now = base.Add(warmupSendGap)
-	if taken, usable := w.process(context.Background(), e, e.warmupCandidates()[0]); !taken || !usable || pings.Load() != 1 {
+	now = now.Add(warmupSendGap)
+	if taken, usable := w.process(context.Background(), e, w.candidates(e)[0]); !taken || !usable || pings.Load() != 1 {
 		t.Fatal("missed quiet gap")
 	}
 	if !e.states[c.id].NextRefresh.IsZero() || len(e.quotaWake) != 1 {
@@ -166,11 +152,11 @@ func TestWarmupUsesShortQuietGapAndReturnsUnsentSlot(t *testing.T) {
 		s.Snapshot = &q
 		s.observeWarmupWithLedger(q, at, cfg, w.ledger)
 		e.states[c.id] = s
-		for _, c := range e.warmupCandidates() {
+		for _, c := range w.candidates(e) {
 			w.process(context.Background(), e, c)
 		}
 	}
-	if pings.Load() != 1 || len(w.ledger.retries) != 0 {
+	if pings.Load() != 1 || w.ledger.record(c.key).RetryPending {
 		t.Fatal("delayed quota after a reply caused another request")
 	}
 }
@@ -187,42 +173,32 @@ func TestWarmupUnsentDispatchRestoresClaimAndRetry(t *testing.T) {
 		}
 	}()
 	now := time.Unix(2_000_000_000, 0)
-	ws := "shared-team"
-	key := warmupMemberKey(ws, "new")
+	key := warmupMemberKey("shared-team", "new")
 	c := warmupCandidate{key: key, cycle: now.Add(-time.Minute)}
-	ok, _, _, undo, err := l.reserveDispatch(c, ws, now)
-	if !ok || err != nil {
-		t.Fatalf("reserve: %t %v", ok, err)
-	}
-	if err := undo(); err != nil {
-		t.Fatal(err)
-	}
-	l.close()
-	l, err = openWarmupLedger(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if l.cycleRecord(key).CatchUpUsed {
-		t.Fatal("unsent reservation consumed catch-up")
-	}
-	if ok, _, _, _, err := l.reserveDispatch(c, ws, now); !ok || err != nil {
-		t.Fatalf("slot was lost across reload: %t %v", ok, err)
-	}
-	if err := l.recordUncertain(key, c.cycle, now); err != nil {
-		t.Fatal(err)
-	}
-	c.retry = true
-	if ok, _, _, undo, err := l.reserveDispatch(c, ws, now.Add(warmupRetryDelay)); !ok || err != nil {
-		t.Fatalf("retry unavailable: %t %v", ok, err)
-	} else if err := undo(); err != nil {
-		t.Fatal(err)
-	}
-	l.close()
-	l, err = openWarmupLedger(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !l.retries[key].AttemptedAt.Equal(now) || l.retries[key].Closed {
-		t.Fatal("known unsent retry was lost")
+	for _, retry := range []bool{false, true} {
+		c.retry = retry
+		if retry {
+			if err := l.put(key, warmupRecord{Claim: c.cycle.Unix(), AttemptedAt: now.Unix(), RetryPending: true}); err != nil {
+				t.Fatal(err)
+			}
+			c.first = now.Add(warmupRetryDelay)
+			now = c.first.Add(time.Minute)
+		}
+		prior := l.record(key)
+		undo, err := l.reserve(c, now)
+		if err != nil || undo == nil {
+			t.Fatalf("reserve: %v", err)
+		}
+		if err := undo(); err != nil {
+			t.Fatal(err)
+		}
+		l.close()
+		l, err = openWarmupLedger(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if l.record(key) != prior {
+			t.Fatal("unsent reservation not restored")
+		}
 	}
 }

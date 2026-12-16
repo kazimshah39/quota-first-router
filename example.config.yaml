@@ -7,6 +7,7 @@ plugins:
     quota-first-router:
       enabled: true
       priority: 100
+      routing_mode: tier_priority  # or earliest_reset to ignore tiers
       poll_interval: 1m
       max_age: 5m
       request_timeout: 10s

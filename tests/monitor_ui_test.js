@@ -46,9 +46,39 @@ async function main() {
   const guide = fs.readFileSync(require('node:path').join(__dirname,'../web/monitor.html'),'utf8').match(/<dialog id="monitor-help"[\s\S]*?<\/dialog>/)?.[0];
   assert.ok(guide, 'the guide is included in the dashboard');
   assert.match(guide, /Weekly reset priority on:[\s\S]*?12 hours[\s\S]*?A lower tier can go first/);
-  assert.match(guide, /Normal order:[\s\S]*?highest usable tier[\s\S]*?five-hour quota resets soonest/);
+  assert.match(guide, /Tier priority[\s\S]*?highest usable tier[\s\S]*?five-hour quota resets soonest/);
   assert.match(guide, /If B hits its five-hour limit, use A/);
   assert.match(guide, /<code>weekly_reset_priority_hours<\/code>\) to a whole number from 1 to 48/);
+  assert.match(guide, /<form method="dialog"><button type="submit" autofocus>Close/);
+  assert.match(guide, /id="help-content"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label=/);
+  assert.ok(guide.includes('Only <strong>Use 1 reset credit</strong> spends a credit'));
+  const docs = fs.readFileSync(require('node:path').join(__dirname,'../docs/monitor.md'),'utf8');
+  for (const source of [guide, docs]) {
+    assert.match(source, /Routing mode[\s\S]*Tier priority[\s\S]*Earliest reset/);
+    assert.match(source, /exactly at the cutoff counts/);
+    assert.match(source, /never breaks ties/);
+    assert.match(source, /Exact ties use the .*account ID/);
+    assert.match(source, /matching CPA build.*loopback.*warmup_cpa_url.*warmup_state_dir/);
+    assert.match(source, /Manual priority[\s\S]*router-wide[\s\S]*Resume automatic/);
+    assert.match(source, /pinned by the caller/);
+    assert.match(source, /5h quota left[\s\S]*Weekly left[\s\S]*Resets in/);
+    assert.match(source, /Waiting for timer to start/);
+    assert.match(source, /Temporarily falling back/);
+    assert.match(source, /unsupported model[\s\S]*without clearing the preference/);
+    assert.match(source, /warmup_state_dir.*warmup can be off/);
+    assert.match(source, /not proof of which account served the request/);
+    assert.match(source, /no test prompt and spends no reset credit/);
+    assert.match(source, /When quota is exhausted, the warning icon and reset time replace routine routing and warmup waits/);
+    assert.match(source, /Routing · On hold until/);
+    assert.match(source, /Quota checks continue.*Free exclusion ends automatically/);
+    assert.match(source, /only if normal routing selects it/);
+    assert.match(source, /two fresh checks show no use/);
+    assert.match(source, /up to 3 seconds total/);
+    assert.match(source, /A weekly reset alone does not trigger warmup/);
+    assert.match(source, /After three failed checks in a row, .*Warmup delayed · Check CPA access and account status/);
+    assert.match(source, /retry once, 10–20 minutes later/);
+    assert.doesNotMatch(source, /catch-up|legacy|previous attempt before upgrade|no warmup attempt left/i);
+  }
   const help = element('monitor-help'), helpButton = element('open-help');
   element('help-content').scrollTop = 80;
   helpButton.click();
@@ -85,23 +115,26 @@ async function main() {
   assert.doesNotMatch(list.textContent,/Long window/);
   assert.doesNotMatch(cards()[1].textContent,/5 hours/);
   assert.match(cards()[2].textContent,/Selected/);
-  assert.match(element('health').textContent,/Weekly reset priority on \(24 hours\)/);
+  assert.equal(element('routing-mode').textContent,'Tier priority · Weekly priority 24h','default mode uses tiers');
+  assert.equal(element('health').textContent,'3/4 fresh');
   assert.match(element('activity').textContent,/Weekly quota resets soon/);
   assert.doesNotMatch(element('activity').textContent,/within 12 hours/);
   assert.doesNotMatch(cards()[2].textContent,/Quota usable|Last offered/);
   assert.match(list.textContent,/Timer not started/);
-  assert.match(list.textContent,/Warmup waiting · normal requests running/);
+  assert.match(list.textContent,/Warmup waiting · this account is busy/);
   assert.match(cards()[3].textContent,/Warmup skipped · account identity unclear/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');
-  assert.match(list.textContent,/2h 11m left/);
-  assert.match(list.textContent,/2d 4h left/);
+  assert.match(list.textContent,/2h 11m/);
+  assert.match(list.textContent,/2d 4h/);
   assert.match(cards()[2].textContent,/Reset passed; waiting for fresh quota/);
   assert.equal(element('filter-available').getAttribute('aria-label'),'Available (1)','only the monthly account is available; the elapsed model limit awaits evidence');
   assert.equal(element('model-filter').hidden,true);
+  assert.equal(element('long-window').textContent,'Week / month');
   assert.equal(element('signout').hidden,false);
   assert.equal(element('activity').children.length,1,'latest selection is not rendered twice');
   assert.equal(element('history-note').hidden,true);
-  const timing = `Last read: 56s ago · Next attempt: ${new Date(after(1)).toLocaleString()}`;
+  const timing = 'Last read: 56s ago';
+  assert.equal(element('next-attempt').textContent,'Next attempt: ' + new Date(after(1)).toLocaleString());
   assert.equal(element('connection').textContent,timing);
   assert.equal(list.findAll('details').length,0,'account cards do not have a Details toggle');
   assert.match(cards()[0].textContent,/Quota check failed: quota_http_503/);
@@ -109,27 +142,83 @@ async function main() {
   element('filter-available').click();
   assert.equal(element('connection').textContent,timing,'filters must not change the shared timing');
   element('filter-all').click();
-  const afterUpgrade = {...populated, accounts:[
-    {...populated.accounts[0], warmup_status:'upgrade_wait'},
-    {...populated.accounts[0], id:'exhausted-warmup', warmup_status:'quota_blocked', availability:'exhausted', quota:{...populated.accounts[0].quota, seven_day:{utilization:100,resets_at:after(60)}}},
+  const current = {availability:'ready', quota:{...quota,model_windows:{}}};
+  const recovery = {...populated, accounts:[
+    {...current, id:'checking', routing_status:'checking'},
+    {...current, id:'trial', routing_status:'trial_ready', five_hour_idle:true, warmup_status:'awaiting_idle'},
+    {...current, id:'running', routing_status:'trial_running'},
+    {...current, id:'login', routing_status:'sign_in'},
+    {...current, id:'blocked', routing_status:'unavailable', five_hour_idle:true, warmup_status:'credential_unavailable'},
+    {...current, id:'elapsed', routing_status:'cooldown', routing_until:after(0)},
+    {...current, id:'no-time', routing_status:'cooldown', routing_until:'invalid'},
+    {...current, id:'unknown-code', routing_status:'<unexpected status>', routing_until:after(40)},
+    {...current, id:'cooling', routing_status:'cooldown', routing_until:after(40)},
+    {...current, id:'also-cooling', routing_status:'cooldown', routing_until:after(40), five_hour_idle:true, warmup_status:'account_cooldown', warmup_cooldown_until:after(40)},
+    {...current, id:'busy', routing_status:'checking', five_hour_idle:true, warmup_status:'traffic_in_flight'},
+    {...current, id:'attempted', five_hour_idle:true, warmup_status:'already_attempted'},
+    {...current, id:'persistent-check', five_hour_idle:true, warmup_status:'cpa_unavailable'},
+    {...current, id:'idle-check', five_hour_idle:true, warmup_status:'awaiting_idle'},
+    {...current, id:'five-empty', availability:'exhausted', quota:{...current.quota, five_hour:{utilization:100,resets_at:after(40)}}, routing_status:'cooldown', routing_until:after(40)},
+    {...current, id:'weekly-empty', availability:'exhausted', quota:{...current.quota, seven_day:{utilization:100,resets_at:after(60)}}, five_hour_idle:true, warmup_status:'account_cooldown', warmup_cooldown_until:after(40)},
+    {...current, id:'login-empty', availability:'exhausted', routing_status:'sign_in'},
+    {...populated.accounts[0], id:'exhausted-warmup', routing_status:'cooldown', routing_until:after(40), warmup_status:'quota_blocked', availability:'exhausted', quota:{...populated.accounts[0].quota, seven_day:{utilization:100,resets_at:after(60)}}},
     {...populated.accounts[0], id:'warmup-model-quota', warmup_status:'quota_blocked', quota:{...populated.accounts[0].quota, model_windows:{'warmup-model':[{utilization:100,resets_at:after(60)}]}}},
+    {...populated.accounts[0], id:'warmup-cooldown', warmup_status:'account_cooldown', warmup_cooldown_until:after(40)},
+    {...populated.accounts[0], id:'warmup-unavailable', warmup_status:'credential_unavailable'},
     ...populated.accounts.slice(1),
   ]};
-  element('refresh').click();requests[2].resolve({ok:true,status:200,json:async()=>afterUpgrade});await tick();
-  assert.match(list.textContent,/Warmup waiting · previous attempt before upgrade/);
-  assert.doesNotMatch(list.textContent,/Warmup queued/);
+  element('refresh').click();requests[2].resolve({ok:true,status:200,json:async()=>recovery});await tick();
+  const card = id => cards().find(c=>c.dataset.accountId===id);
+  const labels = {checking:'Checking recovery', trial:'Waiting for a normal request', running:'Trying a normal request', login:'Sign-in required', blocked:'Unavailable in CPA', elapsed:'Checking with CPA', 'no-time':'Checking with CPA'};
+  for (const [id, label] of Object.entries(labels)) {
+    assert.ok(card(id).textContent.includes(id === 'login' ? label : 'Routing · ' + label));
+    assert.doesNotMatch(card(id).textContent,/Ready|failure|failed|warmup|cooldown until/i);
+    assert.ok(guide.toLowerCase().includes(label.toLowerCase()) && docs.toLowerCase().includes(label.toLowerCase()));
+  }
+  assert.doesNotMatch(card('unknown-code').textContent,/Routing|unexpected status/);
+  assert.doesNotMatch(card('attempted').textContent,/warmup/i);
+  assert.match(card('busy').textContent,/Routing · Checking recovery.*Warmup waiting · this account is busy/);
+  assert.doesNotMatch(card('idle-check').textContent,/Warmup waiting|Warmup delayed/);
+  assert.match(card('persistent-check').textContent,/Warmup delayed · Check CPA access and account status/);
+  assert.doesNotMatch(list.textContent,/Warmup waiting · router check/);
+  assert.match(card('login-empty').textContent,/Sign-in required/);
+  assert.doesNotMatch(list.textContent,/Warmup queued|previous attempt before upgrade/);
+  assert.equal(element('activity-count').textContent,'','routing waits are not recorded as failures');
   const exhaustedWarmup = cards().find(card=>card.dataset.accountId==='exhausted-warmup');
   assert.equal(exhaustedWarmup.dataset.exhausted,'true');
   assert.equal(exhaustedWarmup.findAll('span').find(el=>el.className==='quota-alert').attributes['aria-label'],'Quota exhausted');
-  assert.doesNotMatch(exhaustedWarmup.textContent,/Warmup waiting · quota unavailable/);
+  for (const id of ['five-empty','weekly-empty','exhausted-warmup']) {
+    assert.equal(card(id).dataset.exhausted,'true');
+    assert.doesNotMatch(card(id).textContent,/Routing ·|Warmup waiting|cooldown/);
+    assert.ok(card(id).findAll('progress').some(bar=>bar.value===0));
+  }
+  assert.match(card('five-empty').textContent,/40m/);
   const unmarkedWarmup = cards().find(card=>card.dataset.accountId==='warmup-model-quota');
   assert.notEqual(unmarkedWarmup.dataset.exhausted,'true');
   assert.match(unmarkedWarmup.textContent,/Warmup waiting · quota unavailable/);
+  const cooldown = cards().find(card=>card.dataset.accountId==='warmup-cooldown');
+  const retryTime = new Date(after(40)).toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'});
+  assert.match(cooldown.textContent,/Warmup waiting · account cooldown until /);
+  assert.ok(cooldown.textContent.endsWith(retryTime));
+  for (const id of ['cooling','also-cooling']) {
+    assert.match(card(id).textContent,/Routing · On hold until /);
+    assert.ok(card(id).textContent.endsWith(retryTime));
+    assert.doesNotMatch(card(id).textContent,/Warmup waiting|Ready/);
+  }
+  element('filter-available').click();
+  assert.ok(card('login') && card('cooling') && !card('exhausted-warmup'), 'quota filters do not infer CPA eligibility');
+  element('filter-exhausted').click();
+  assert.ok(card('exhausted-warmup') && !card('cooling'));
+  element('filter-all').click();
+  helpButton.click();help.close();
+  assert.equal(requests.length,3,'routing status, help and filters use only the existing snapshot');
+  assert.doesNotMatch(cooldown.textContent,/account unavailable/);
+  assert.match(cards().find(card=>card.dataset.accountId==='warmup-unavailable').textContent,/Warmup skipped · account unavailable/);
   const named = {...populated, accounts:[
     {id:'codex-9router-527e014a-alex+work@example.test.json', availability:'exhausted', quota:{...quota, other_windows:[{utilization:100,resets_at:after(10)}], model_windows:{'gpt-example':[{utilization:100,resets_at:after(3)}]}}, priority:0, warmup_status:'confirmed'},
     {id:'codex-abcd1234-different@example.test-plus.json', email:'alex+work@example.test', availability:'ready', quota:{...quota, model_windows:{}}, priority:10, warmup_status:'refused'},
     {id:'codex-12345678-non-email.json', availability:'unknown'},
-    {id:'codex-aabb1234-other@example.test-free.json', email:'user-name@googlemail.com', availability:'exhausted', free_plan_excluded:true, priority:20, quota:{plan_type:'free'}},
+    {id:'codex-aabb1234-other@example.test-free.json', email:'user-name@googlemail.com', availability:'ready', free_plan_excluded:true, priority:20, quota:{plan_type:'free',five_hour_absent:true,seven_day:{utilization:0,resets_at:after(1440)}}, routing_status:'cooldown', routing_until:after(40), warmup_status:'refused'},
   ]};
   element('refresh').click();requests[3].resolve({ok:true,status:200,json:async()=>named});await tick();
   assert.deepEqual(list.findAll('h3').map(title=>title.textContent), ['user-name@gmail.com','alex+work@example.test','alex+work@example.test','codex-12345678-non-email.json']);
@@ -137,9 +226,9 @@ async function main() {
   assert.match(cards()[2].children[0].textContent,/Plus/);
   assert.match(cards()[0].children[0].textContent,/Free/);
   assert.ok(cards().every(card=>!card.textContent.includes('Priority')));
-  assert.match(list.textContent,/19m left/);
+  assert.match(list.textContent,/19m/);
   assert.match(cards()[1].textContent,/Warmup couldn’t start timer · request refused/);
-  assert.match(cards()[2].textContent,/19m left/,'confirmed warmup still shows the normal reset timer');
+  assert.match(cards()[2].textContent,/19m/,'confirmed warmup still shows the normal reset timer');
   assert.doesNotMatch(cards()[2].textContent,/warmup/i,'confirmed warmup does not add a notice');
   assert.doesNotMatch(cards()[2].textContent,/Other quota limit reached/);
   assert.match(cards()[2].textContent,/gpt-example quota limit reached/);
@@ -152,7 +241,10 @@ async function main() {
   filters[3].click();
   assert.equal(filters[3].getAttribute('aria-pressed'),'true');
   assert.equal(cards().length,1);
-  assert.match(list.textContent,/Excluded from automatic routing and warmup/);
+  assert.doesNotMatch(list.textContent,/Excluded from automatic routing and warmup/);
+  assert.match(list.textContent,/Monthly allowance/);
+  assert.equal(list.findAll('progress')[0].value,100);
+  assert.doesNotMatch(list.textContent,/Routing ·|On hold|Warmup couldn’t/);
   filters[2].click();
   assert.deepEqual(cardIds(),[named.accounts[0].id]);
   assert.equal(list.findAll('h2')[0].textContent,'Tier 3 (Priority 0)','filters do not renumber tiers');
@@ -192,7 +284,8 @@ async function main() {
   assert.equal(requests.length,8);
   document.hidden=false;document.visibilitychange();
   assert.equal(requests.length,9,'returning visible reads immediately');
-  assert.equal(element('connection').textContent,'Last read: Not yet · Next attempt: Not scheduled');
+  assert.equal(element('connection').textContent,'Last read: Not yet');
+  assert.equal(element('next-attempt').textContent,'Next attempt: Not scheduled');
   const resetView = {...snapshot, accounts:[
     {id:'first.json', auth_index:'first', can_check_resets:true, availability:'ready', quota:{...quota, read_at:after(-1), reset_credits_available:1}},
     {id:'empty.json', auth_index:'empty', can_check_resets:true, availability:'ready', quota:{...quota, read_at:after(-1), reset_credits_available:0}},
@@ -202,7 +295,7 @@ async function main() {
   respond(8, resetView);await tick();
   const badges = list.findAll('button').filter(b => b.className === 'reset-badge');
   assert.deepEqual(badges.map(b=>b.textContent).sort(), ['0','1','?']);
-  assert.ok(cards().every(card=>card.children[0].findAll('.reset-badge').length === 1),'reset count sits in the card header');
+  assert.ok(cards().every(card=>card.findAll('.reset-badge').length === 1),'one credit count per account row');
   assert.equal(list.findAll('.reset-line').length,0,'no extra footer');
   assert.ok(badges.some(b=>b.getAttribute('aria-label').includes('Reset credits not reported')));
   const reset = () => list.findAll('button').find(b => b.getAttribute('aria-label') === 'Reset limits for first.json · 1 reset credit left');
@@ -210,14 +303,25 @@ async function main() {
   assert.match(requests[9].url,/reset-credits\?auth_index=first&observed_at=\d+$/);
   assert.equal(requests[9].options.method,'GET');
   const expiry = mins => new Date(Date.now()+mins*60_000).toISOString();
-  respond(9,{code:'ready',available_count:1,ticket:'synthetic-token',credit_expires_at:expiry(3*1440+8*60+10)});await tick();
-  assert.match(element('reset-message').textContent,/use one credit/);
-  assert.match(element('reset-message').textContent,/This credit expires in 3 days and 8 hours\./);
+  const soon = expiry(3*1440+8*60+10), later = expiry(10*1440+60+10), past = expiry(-1440);
+  const creditRows = () => element('reset-credit-list').children;
+  respond(9,{code:'ready',available_count:2,ticket:'synthetic-token',credits:[
+    {status:'available',expires_at:soon,use_next:true}, {status:'available',expires_at:later},
+    {status:'expired',expires_at:past}, {status:'redeemed'},
+  ]});await tick();
+  assert.match(element('reset-message').textContent,/2 reset credits left.*use one credit/);
+  assert.equal(creditRows().length,4);
+  assert.match(creditRows()[0].textContent,/AvailableUsed next.*3 days and 8 hours left/);
+  assert.match(creditRows()[1].textContent,/10 days and 1 hour left/);
+  assert.equal(creditRows()[0].findAll('time')[0].dateTime,soon);
+  assert.equal(creditRows()[1].findAll('time')[0].dateTime,later);
+  assert.match(creditRows()[2].textContent,/Expired/);
+  assert.match(creditRows()[3].textContent,/Used.*No expiry reported/);
   element('reset-close').click();
   assert.equal(requests.length,10,'Cancel did not consume a credit');
   assert.equal(reset().focused,true);
-  reset().click();respond(10,{code:'ready',available_count:1,ticket:'fresh-token',credit_expires_at:expiry(75)});await tick();
-  assert.match(element('reset-message').textContent,/This credit expires in 1 hour\./);
+  reset().click();respond(10,{code:'ready',available_count:1,ticket:'fresh-token',credits:[{status:'available',expires_at:expiry(75),use_next:true}]});await tick();
+  assert.match(creditRows()[0].textContent,/1 hour left/);
   element('reset-confirm').click();element('reset-confirm').click();
   assert.equal(requests.length,12,'double click only submits once');
   assert.equal(requests[11].options.method,'POST');
@@ -228,12 +332,151 @@ async function main() {
   assert.equal(requests.length,13);
   respond(12,resetView);await tick();
   element('reset-close').click();
-  for (const [i, end, text] of [[13, null, /No expiry reported/], [14, expiry(-1), /may have expired/], [15, expiry(0.5), /less than 1 minute/]]) {
-    reset().click();respond(i,{code:'ready',available_count:1,ticket:'fresh-token',credit_expires_at:end});await tick();
-    assert.match(element('reset-message').textContent,text);
+  for (const [i, end, text] of [[13, null, /No expiry reported/], [14, expiry(-1), /Expired/], [15, expiry(0.5), /less than 1 minute left/]]) {
+    reset().click();respond(i,{code:'ready',available_count:1,ticket:'fresh-token',credits:[{status:'available',expires_at:end,use_next:true}]});await tick();
+    assert.match(creditRows()[0].textContent,text);
     element('reset-close').click();
   }
-  console.log('PASS monitor: quota bars, timing, theme, logout, reset confirmation and relative credit expiry');
+  reset().click();respond(16,{code:'no_eligible_credit',available_count:0,credits:[{status:'redeemed',expires_at:past}]});await tick();
+  assert.match(element('reset-message').textContent,/0 reset credits left/);
+  assert.match(creditRows()[0].textContent,/Used/);
+  assert.equal(element('reset-confirm').hidden,true);
+  element('reset-close').click();
+  reset().click();respond(17,{code:'no_eligible_credit',available_count:0,credits:[]});await tick();
+  assert.equal(element('reset-credit-details').hidden,true);
+  assert.equal(creditRows().length,0);
+  element('reset-close').click();
+  console.log('PASS monitor: quota, routing recovery, warmup, guide, timing, theme, logout and reset credits');
+
+  const notice = element('priority-notice'), resume = element('priority-clear');
+  const detail = element('priority-detail'), message = element('priority-message');
+  const pin = id => card(id)?.querySelector('.priority-pin');
+  const latest = () => requests.at(-1);
+  const reply = async (result, status=200) => {
+    latest().resolve({ok:status===200, status, json:async()=>result});
+    await tick();
+  };
+  const priorityView = {...resetView, accounts:resetView.accounts.map((a,i)=>({...a,priority_key:i!==2?'key-'+a.auth_index:undefined})),
+    history:{...snapshot.history,decisions:[{model:'demo', at:after(-2), decision:{auth_id:'empty.json',reason:'manual_priority',candidates:[{auth_id:'empty.json'}]}}]}};
+  element('refresh').click();await reply(priorityView);
+  assert.equal(notice.hidden,true);
+  assert.equal(list.findAll('.priority-pin').length,0,'unsupported monitor has no pins');
+  const across = {...priorityView,routing_mode:'earliest_reset',selection_policy:'earliest_reset',
+    accounts:priorityView.accounts.map((a,i)=>({...a,priority:[20,0,10][i]})),
+    history:{...snapshot.history,decisions:['earliest_reset','usable_unknown_reset','quota_unknown_delegate'].map((reason,i)=>({
+      model:'demo',at:after(-i),decision:{reason,auth_id:i===2?'':'empty.json',candidates:[{auth_id:'empty.json'}]},
+    }))}};
+  element('refresh').click();await reply(across);
+  assert.equal(element('routing-mode').textContent,'Earliest reset');
+  assert.equal(element('long-window').textContent,'Weekly left');
+  assert.doesNotMatch(element('health').textContent,/Weekly reset priority/);
+  assert.deepEqual(list.findAll('h2').map(title=>title.textContent),['Tier 1','Tier 2','Tier 3']);
+  assert.deepEqual(cardIds(),['first.json','unknown.json','empty.json'],'tier order stays independent of the selected account');
+  assert.match(card('empty.json').textContent,/Selected/);
+  assert.doesNotMatch(list.textContent,/priority/i);
+  assert.ok(list.findAll('h2').every(h=>h.className!=='sr-only'));
+  assert.match(activity.textContent,/Earliest five-hour reset across all tiers/);
+  assert.match(activity.textContent,/Usable quota; reset time unknown/);
+  assert.match(activity.textContent,/CPA decided.*Quota unknown; delegated to CPA/);
+  assert.doesNotMatch(activity.textContent,/highest usable tier|quota_unknown_delegate/);
+  element('refresh').click();await reply({...across,selection_policy:'near_weekly_reset_then_earliest_reset',weekly_reset_priority_hours:1});
+  assert.equal(element('routing-mode').textContent,'Earliest reset · Weekly priority 1h');
+  element('search').value='empty';filters[1].click();
+  assert.deepEqual(list.findAll('h2').map(h=>h.textContent),['Tier 3'],'search and filters preserve tier numbers');
+  element('search').value='';filters[0].click();
+  const automatic = {...priorityView,routing_mode:'tier_priority',manual_priority:{revision:'one'}};
+  element('refresh').click();await reply(automatic);
+  assert.equal(element('routing-mode').textContent,'Tier priority');
+  assert.doesNotMatch(element('health').textContent,/Weekly reset priority/);
+  assert.equal(notice.hidden,true,'automatic mode has no notice');
+  assert.equal(list.findAll('.priority-pin').length,2);
+  assert.equal(pin('unknown.json'),undefined);
+  const first = pin('first.json');
+  assert.equal(first.type,'button');
+  assert.match(first.getAttribute('aria-label'), /Manual priority.*first.json.*router-wide/);
+  assert.equal(first.getAttribute('aria-pressed'),'false');
+  assert.ok(reset(),'reset controls remain separate');
+  element('refresh').click();const oldPoll = latest();
+  document.activeElement = first;
+  first.click();
+  assert.equal(oldPoll.options.signal.aborted,true);
+  const post = latest();
+  assert.equal(post.url,'/v0/management/plugins/quota-first-router/manual-priority');
+  assert.equal(post.options.method,'POST');
+  assert.equal(post.options.headers.Authorization,'Bearer secret');
+  assert.equal(post.options.headers['Content-Type'],'application/json');
+  assert.equal(post.options.redirect,'error');
+  assert.equal(post.options.credentials,'same-origin');
+  assert.deepEqual(JSON.parse(post.options.body),{action:'set',auth_index:'first',revision:'one',priority_key:'key-first'});
+  assert.equal(pin('empty.json').getAttribute('aria-disabled'),'true');
+  first.click();pin('empty.json').click();element('refresh').click();
+  assert.equal(latest(),post,'save blocks competing writes and polls');
+  await reply({ok:true});
+  const reread = latest();
+  assert.match(reread.url,/\/monitor$/);
+  first.click();assert.equal(latest(),reread,'wait for a new revision');
+  const active = {...priorityView,manual_priority:{revision:'two',auth_index:'first'}};
+  await reply(active);
+  oldPoll.resolve({ok:true,status:200,json:async()=>automatic});await tick();
+  first.click();assert.equal(latest(),reread,'detached buttons cannot write with stale evidence');
+  pin('first.json').handlers.click({detail:2});
+  assert.equal(latest(),reread,'a fast save cannot turn the second click into a clear');
+  assert.equal(pin('first.json').focused,true,'refresh preserves keyboard focus');
+  document.activeElement = null;
+  assert.equal(notice.hidden,false);
+  assert.equal(element('priority-name').textContent,'first.json');
+  assert.match(detail.textContent,/Router-wide.*Waiting for timer to start.*5h quota ends/);
+  assert.equal(pin('first.json').getAttribute('aria-pressed'),'true');
+  assert.doesNotMatch(card('first.json').textContent,/Manual priority/);
+  assert.doesNotMatch(card('first.json').textContent,/Selected/);
+  assert.match(card('empty.json').textContent,/Selected/);
+  assert.match(activity.textContent,/Manual priority/);
+  pin('empty.json').click();
+  assert.deepEqual(JSON.parse(latest().options.body),{action:'set',auth_index:'empty',revision:'two',priority_key:'key-empty'});
+  await reply({ok:true});
+  const paused = {...priorityView,manual_priority:{revision:'three',auth_index:'empty',until:after(19),paused:true},
+    accounts:priorityView.accounts.map(a=>a.auth_index==='empty' ? {...a,priority_key:undefined,availability:'exhausted'} : a)};
+  await reply(paused);
+  assert.equal(card('empty.json').dataset.exhausted,'true');
+  assert.ok(card('empty.json').querySelector('.quota-alert'));
+  assert.equal(pin('empty.json').getAttribute('aria-pressed'),'true');
+  assert.match(card('empty.json').textContent,/Selected/);
+  assert.match(detail.textContent,/Temporarily falling back.*Until 5h quota ends/);
+  assert.ok(detail.textContent.includes(new Date(after(19)).toLocaleString()));
+  filters[1].click();
+  assert.equal(card('empty.json'),undefined);
+  assert.equal(element('priority-name').textContent,'empty.json');
+  assert.equal(notice.hidden,false);
+  resume.click();
+  assert.deepEqual(JSON.parse(latest().options.body),{action:'clear',revision:'three'});
+  await reply({code:'stale_priority',message:'secret'},409);
+  assert.match(latest().url,/\/monitor$/);
+  await reply(active);
+  assert.match(message.textContent,/Manual priority changed/);
+  assert.doesNotMatch(message.textContent,/secret/);
+  assert.equal(element('priority-name').textContent,'first.json');
+  pin('first.json').click();
+  assert.deepEqual(JSON.parse(latest().options.body),{action:'clear',revision:'two'});
+  await reply({ok:true});await reply(automatic);
+  assert.equal(notice.hidden,true);
+  assert.equal(element('priority-name').textContent,'');
+  for (const [code, pattern] of [['not_eligible',/Account or quota changed/],['invalid_request',/Refresh/],['priority_unavailable',/unavailable/]]) {
+    pin('first.json').click();await reply({code},400);await reply(automatic);
+    assert.match(message.textContent,pattern);
+  }
+  pin('first.json').click();await reply({},403);
+  assert.equal(element('private').hidden,true);
+  assert.equal(message.textContent,'');
+  submit('secret');await reply(active);
+  resume.click();const logoutWrite = latest();element('signout').click();
+  await reply({ok:true});
+  assert.equal(latest(),logoutWrite,'late POST response does not restart polling');
+  assert.equal(element('routing-mode').textContent,'');
+  assert.equal(element('routing-mode').hidden,true);
+  assert.equal(element('priority-name').textContent,'');
+  assert.equal(detail.textContent,'');
+  assert.equal(writes,0);
+  console.log('PASS monitor: routing modes, weekly override, manual priority eligibility, set, replace, pause, clear, history, stale data, errors and logout');
 }
 
 async function routingOrder() {
@@ -251,7 +494,7 @@ async function routingOrder() {
   const preferences = {preferences:{routing_card_order:{'credential:bravo.json':'1','credential:alpha.json':'2','credential:delta.json':'3'}}};
   const control = {snapshot:0, offline:false};
   const reads = [];
-  const snapshot = () => ({server_time:'2026-01-01T00:00:00Z', state:'healthy', accounts, history:{epoch:'one', incidents:[], decisions:[{
+  const snapshot = () => ({server_time:'2026-01-01T00:00:00Z', state:'healthy', routing_mode:control.mode, accounts, history:{epoch:'one', incidents:[], decisions:[{
     model:control.snapshot ? 'other-model' : 'first-model',
     decision:{auth_id:accounts[control.snapshot].id, candidates:[{
       auth_id:accounts[control.snapshot].id, priority:99, five_hour_reset:control.snapshot ? '2026-01-01T00:01:00Z' : '2026-01-01T04:00:00Z',
@@ -287,10 +530,12 @@ async function routingOrder() {
   assert.deepEqual(order(),expected,'a new pick, changed reset and console outage must not reorder cards');
   assert.deepEqual(selected(),['alpha-old-id']);
   control.offline=false;
+  control.mode='earliest_reset';
   preferences.preferences.routing_card_order['credential:alpha.json']='0';
   element('refresh').click();await tick();
   assert.deepEqual(order(),['alpha-old-id','bravo.json','delta.json','charlie.json','echo.json'],'refresh reads changes saved on the Routing page');
-  console.log('PASS monitor: saved Routing order, stable tier numbers and Selected badge, and offline fallback');
+  assert.deepEqual(list.findAll('h2').map(h=>h.textContent),['Tier 2','Tier 3'],'both modes follow the saved board');
+  console.log('PASS monitor: saved Routing order in both modes, stable tier numbers and Selected badge, and offline fallback');
 }
 
 main().then(routingOrder).catch(error=>{console.error(error);process.exitCode=1;});

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -37,8 +36,9 @@ func TestWarmupLedgerExclusiveAndDurable(t *testing.T) {
 	}
 	now := time.Unix(2_000_000_000, 0)
 	key := warmupMemberKey("account", "test-user")
-	if ok, err := l.claim(key, now.Add(-time.Minute), now, false); err != nil || !ok {
-		t.Fatalf("first claim = %v %v", ok, err)
+	c := warmupCandidate{key: key, cycle: now.Add(-time.Minute)}
+	if undo, err := l.reserve(c, now); err != nil || undo == nil {
+		t.Fatalf("reserve: %v", err)
 	}
 	l.close()
 	l, err = openWarmupLedger(dir)
@@ -46,46 +46,19 @@ func TestWarmupLedgerExclusiveAndDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer l.close()
-	for _, cycle := range []time.Time{now.Add(-time.Minute), now.Add(-time.Minute + 3*time.Second), now.Add(-5 * time.Hour)} {
-		if ok, err := l.claim(key, cycle, now, true); err != nil || ok {
-			t.Fatalf("duplicate claim = %v %v", ok, err)
-		}
+	r := l.record(key)
+	if r.Claim != c.cycle.Unix() || r.AttemptedAt != now.Unix() || r.RetryPending {
+		t.Fatalf("bad claim: %+v", r)
 	}
-	if ok, err := l.claim(key, now.Add(48*time.Hour), now.Add(48*time.Hour), false); err != nil || ok {
-		t.Fatalf("replayed a previously claimed account with no known boundary: %v %v", ok, err)
+	c.cycle = now.Add(48 * time.Hour)
+	if undo, err := l.reserve(c, c.cycle); err != nil || undo != nil {
+		t.Fatalf("replayed after restart: %v", err)
 	}
-	if ok, err := l.claim(key, now.Add(5*time.Hour-time.Minute), now.Add(5*time.Hour), true); err != nil || !ok {
-		t.Fatalf("next cycle claim = %v %v", ok, err)
-	}
-	var entries map[string]int64
-	raw, err := os.ReadFile(filepath.Join(dir, warmupLedgerFile))
-	if err != nil || json.Unmarshal(raw, &entries) != nil || len(entries) != 1 || entries[key] != now.Add(5*time.Hour-time.Minute).Unix() {
-		t.Fatalf("invalid journal: %v, %v", entries, err)
-	}
-}
-
-func TestWarmupWeeklyRecoveryClaimSurvivesRestart(t *testing.T) {
-	dir := provisionWarmupState(t)
-	l, err := openWarmupLedger(dir)
-	if err != nil {
+	if err := os.Remove(filepath.Join(dir, warmupLedgerFile)); err != nil {
 		t.Fatal(err)
 	}
-	now := time.Unix(2_000_000_000, 0)
-	key := warmupMemberKey("recovery", "test-user")
-	if ok, err := l.claim(key, now.Add(-6*time.Hour), now, false); !ok || err != nil {
-		t.Fatalf("original claim: %v %v", ok, err)
-	}
-	if ok, err := l.claim(key, now.Add(-time.Minute), now, true); !ok || err != nil {
-		t.Fatalf("weekly recovery claim: %v %v", ok, err)
-	}
-	l.close()
-	l, err = openWarmupLedger(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.close()
-	if ok, err := l.claim(key, now.Add(-time.Minute), now, true); ok || err != nil {
-		t.Fatalf("repeated recovery after reload: %v %v", ok, err)
+	if err := l.put(key, r); err == nil {
+		t.Fatal("recreated missing journal")
 	}
 }
 

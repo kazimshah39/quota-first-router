@@ -1,12 +1,12 @@
 # Operation and rollback
 
-## Monitor and routing in 0.2.0
+## Monitor and routing
 
-See [monitor guide](monitor.md) for menu/direct paths, memory-only fallback login, public-shell/private-API split, health/reason meanings, history reset/eviction and disabled-route recovery. Reloading the monitor does not refresh provider quota or change config. The separate **Reset limits** action requires management access and confirmation, uses one available Codex reset credit, and triggers a quota check for that account. The monitor does not prove actual request outcomes. Version 0.2.0 has no separate routing mode. Use CPA’s **Enabled** switch. Turning it on puts the scheduler into use; pending or stale quota delegates to CPA as usual. Turning it off stops the scheduler and quota worker and may remove the monitor page. A legacy shadow preview is migrated with `enabled: false` and its `mode` setting removed, so upgrading does not activate routing. Keep the prior native library and a protected backup.
+Use the [monitor guide](monitor.md) for the account labels, filters and examples. **Enabled** runs the scheduler and quota worker. Disabling the plugin also stops automatic recovery and warmup and can remove the monitor. Keep the current switch position across upgrades.
 
 ## Before a rollout
 
-1. Confirm CPA 8.1.0, management access, native library architecture, existing scheduler plugins, and current priorities. Do not change account tiers for this plugin.
+1. Confirm the [matched CPA 8.1.13 build](../host/README.md), management access, native library architecture, existing scheduler plugins, and current priorities. Do not change account tiers for this plugin.
 2. Run `make test`, `make build`, and the isolated `make integration-test` first.
 3. Store a mode-0600 configuration backup outside Git. Record its SHA256 and the plugin artifact SHA256. Do not put OAuth material, API keys, or management secrets in project files or reports.
 4. If CPA uses `requests.proxy-url`, copy that value to this plugin's `proxy_url` without exposing it in logs. Per-account settings take precedence.
@@ -15,33 +15,35 @@ See [monitor guide](monitor.md) for menu/direct paths, memory-only fallback logi
 
 The enabled plugin excludes provider-confirmed Free accounts from automatic, exclusively Codex scheduling and from warmup. This is not a CPA-wide credential block: explicit pins and mixed-provider requests still follow CPA. Plan detection uses a successful provider quota read, never a filename. Until the provider reports a plan, existing routing policy applies. A transient quota error can leave a known plan cached for the same credential; a replacement or a new observation can change it. Non-Free accounts still use the same priority and reset order.
 
+## Automatic quota recovery
+
+Configure the matched standalone CPA's numeric loopback origin in `warmup_cpa_url` and an absolute private directory in `warmup_state_dir`. On Linux/macOS use mode 0700, owned by the service user. Put the existing management bearer key (not its hash) in `cpa-management.key`, mode 0600. Reconfigure after changing the key. These settings are shared with warmup; recovery works with warmup off. If management is unreachable, the scheduler keeps working but no new trial is authorized. Use the default one-minute poll interval: the two observations must be at least 45 seconds apart and less than two minutes apart. Slow polls or a longer configured interval may leave the hold in place.
+
+For a structured Codex account limit, CPA matches the original 300-minute or 10,080-minute window, deadline and exact workspace member. A moved date alone does not count. The same allowance must have room again, and the other reported limits must be usable. Generic throttling, billing, authentication and forced blocks are not refill signals. For example, a healthy five-hour bar does not override an exhausted weekly bar.
+
+With fill-first or round-robin and session affinity off, CPA can offer a recovered account to this scheduler for a normal unpinned request. Only the usual winner can try. While that attempt runs, other requests can use other accounts. A completed response releases the original quota layer, preserving independent model blocks. A refusal, cancellation or incomplete stream does not clear it or allow another attempt on the same evidence. CPA retains its normal failover rules. No probe, manual verification or credit is part of automatic recovery.
+
+Manual redemption is separate. Opening the dialog only checks credits. **Use 1 reset credit** confirms the exact login and earliest eligible credit. The router checks the result with a targeted quota read. Only a confirmed redemption plus restored capacity can remove the same unchanged quota hold. No broad cooldown reset is used.
+
+## Manual priority
+
+Requires the matched CPA and [recovery setup](#automatic-quota-recovery) on Linux or macOS. Warmup need not be enabled. The plugin creates a private `manual-priority.json.lock` and saves a single choice atomically in `manual-priority.json` in the same directory, separate from the warmup journal. Keep that directory local to one router. If the lock or connection is unavailable, do not assume the preference is active. Never restore an old choice over a newer one.
+
+Use the pin on an eligible row to set or replace the router-wide preference. **Resume automatic** clears it. Mode changes do not change the selected member or extend its timer. After reload, only fresh matching quota and CPA evidence can activate it. A matching structured account-limit 429, five-hour or weekly exhaustion, a confirmed new five-hour window, expiry, sign-in required, Free, disablement, removal or replacement ends it. A transient failure or missing model does not. See the [monitor guide](monitor.md#manual-priority).
+
 ## Optional Codex warmup
 
-Warmup is **off by default**. It does not change routing order. A warmup is a real Codex request that asks for a short reply. It uses quota and does not check credit balances or redeem reset credits. Enable it only when you are comfortable sending those requests to your accounts. Free, disabled, cooling-down, or out-of-quota accounts are skipped. Use only on a standalone CPA with the loopback management API. Do not run another warmer for the same accounts.
+Warmup is **off by default** and spends real quota. Use a single worker for a set of accounts. In the same private directory, create an empty `warmup-attempts.lock` and a `warmup-journal.json` containing `{}`, both mode 0600, **only on first setup**. Missing, invalid or locked state pauses warmup. Preserve the journal across upgrades; never replace newer attempts with older state. The worker has no old-format reader. Migrate previous member claims offline with CPA stopped before switching builds. Warmup is not supported on Windows.
 
-On Linux/macOS, provision a dedicated local state directory owned by the CPA user, mode `0700`. Create `warmup-attempts.lock` (empty) and `warmup-attempts.json` (initially `{}`) with mode `0600` **only on first setup**. Add `cpa-management.key`, mode `0600`, containing the existing CPA management bearer key, not its hash. Keep these files and the automatically created `warmup-cycles.json`, `warmup-retries.json` and `warmup-upgrade.json` across updates; never restore older state over newer state. Invalid or locked state pauses warmup, not routing. Warmup is not supported on Windows. Reconfigure after replacing the key file.
+Enable `warmup_after_reset` only if desired. The default `warmup_model` is GPT-6 Luna (`gpt-6-luna`). Two fresh readings must show zero use and a five-hour deadline moving with the clock. A fixed deadline is active even at zero. Startup, early refills and scheduled resets use the same check. Weekly recovery or time since the last attempt alone never starts warmup. The account must have usable quota, a supported model and an unambiguous workspace and user. Free, disabled and cooling accounts are skipped. No paid credit balance is required.
 
-Set `warmup_cpa_url` to the numeric loopback origin, `warmup_state_dir` to the absolute state directory, and enable `warmup_after_reset`. The default `warmup_model` is **GPT-6 Luna** (`gpt-6-luna`). The local management key is used only for read-only account, model, and in-flight checks. The small upstream request uses the exact Codex OAuth credential and the same outbound proxy policy as quota polling, with no redirects or fallback. Warmup identifies a member by the selected workspace and user in the access token, not by email or filename. Different users in one workspace warm up separately. Missing, mismatched or duplicate identities are skipped without affecting routing. If CPA uses a global proxy, set the existing plugin `proxy_url` to match it. Weekly routing options remain independent. See [transport verification](warmup-feasibility.md).
+CPA grants a short window only for the exact idle member. At both checks, a past quota deadline alone is not a block, even if the stored account status still says unavailable. An active restriction still wins. After three consecutive failed CPA checks, verify the management connection and account status. The worker retries automatically without consuming a claim for a failed check. Existing work wins. Other accounts continue. New unpinned traffic for the warming account waits at most three seconds total across retries, not for later quota confirmation. The worker saves the claim before committing the grant. Provably unsent work may return it. Only an uncertain send can retry once, 10–20 minutes later, after two new eligible readings following the wait. A reply or refusal consumes the slot until an active timer is seen and a new idle episode begins. See [transport checks](warmup-feasibility.md).
 
-The worker remembers each confirmed five-hour deadline across restarts, even when it cannot warm up immediately. It sends one warmup after two fresh checks show the timer is idle and quota is usable. If weekly quota is exhausted, it waits and checks again when quota returns. A verified weekly recovery is also a fallback when there was no known five-hour deadline. For an already-idle account with only an old attempt on record, one durable catch-up is allowed after at least five hours and 20 minutes without a recent attempt. If the timer still does not start, no further catch-up is sent without a newly confirmed boundary. The worker defers while CPA reports normal work in flight; checking does not lock out arriving user traffic. Only quota readings showing a stable new timer confirm warmup.
+## Codex routing diagnostics
 
-When upgrading from a version that recorded attempts by workspace, the worker keeps the old records. The first time it checks a ready candidate against an old record, it saves a wait of five hours and 20 minutes for that workspace. An old record does not say which member was warmed or when the request was sent. The wait survives restart. It does not block newer member history when the worker has a newer member attempt and independently observed a later fixed timer end or now sees that timer is idle. Afterward, members are checked separately as usual. If rolling back to a workspace-keyed build, disable warmup first and leave it off while that build is running; it cannot see the newer per-member claims. Do not roll back the state files.
+CPA logs `quota-first-router: codex pick` when the router sees a Codex-only scheduling decision, and `quota-first-router: codex usage` when CPA sends a Codex usage record for a request with an identifiable HTTP trace. Match records by `selection_id`; use `trace_id` to link them to the HTTP request or a Combo Access summary. A pick alone is not proof of execution. Built-in picks and aborted attempts may not have both records. `cpa_ttft_ms` is CPA's upstream usage measurement, not the time the client received useful output.
 
-A standard uncertain result can be retried once, 10–20 minutes after dispatch, if two fresh readings taken after the wait prove the timer is still idle. Refusals, active timers and ineligible accounts do not retry. Migration catch-up and weekly-only recovery never retry. Each attempt or retry slot is saved before dispatch; a restart does not replay it.
-
-## Legacy v0.1.x shadow-first canary
-
-The following shadow-specific steps apply only to published v0.1.x. For 0.2.0, verify the build on a disposable CPA first, then explicitly enable the plugin when ready. `tests/live_canary.py` targets the enable/disable candidate.
-
-For the published Linux release, place `quota-first-router.so` as a regular file in the resolved platform plugin directory, then configure it with `enabled: true`, `priority: 100`, `mode: shadow`. Use the existing management config API (or the dashboard plugin config editor). Verify `registered` and `effective_enabled` in the plugins list and authenticated status; do not assume a file copy loaded it. Existing plugin settings must be preserved.
-
-Wait for trustworthy quota snapshots. Check every enabled Codex account: five-hour utilization/reset, long-window quota, errors and freshness. Do not infer correct behavior from a status endpoint existing. Send a minimal normal Codex request and check that `last_decision` proposes the nearest reset in the highest usable tier, while shadow mode changes no actual choice. Compare with an independently computed snapshot order. Existing traffic may update `last_decision`; use an isolated canary instance if request attribution is ambiguous.
-
-## Active canary gate
-
-Only proceed after shadow evidence is correct. PATCH config with `{"mode":"active"}`. Wait for its mode and refreshed snapshots, then send a minimal request. Observe the account actually selected through CPA's request usage records; compare it to the proposal and current host cooldown/eligibility state. Do not deliberately exhaust real accounts. A small number of failover attempts is acceptable if the host reports a real failure; stop repeated attempts if all accounts cannot serve the canary model.
-
-Run a real-account canary only with the operator's authorization. It can consume a small amount of model quota. The optional tests/live_canary.py requires an already installed library, explicit configuration/environment/database paths and an authorization flag; it never copies a library over a potentially mapped artifact and is never run by public CI.
+The `account` fingerprint is shared by pick and usage logs in the same loaded instance and changes on reload. Logs do not include raw account IDs, keys, prompts, output, or upstream error bodies. Usage logging requires CPA usage statistics and delivery to the plugin.
 
 ## Rollback
 
@@ -49,28 +51,20 @@ PATCH `/v0/management/plugins/quota-first-router/enabled` with `{"enabled":false
 
 If full config restoration is needed, reconcile unrelated concurrent edits first; never overwrite newer user changes blindly. Prefer disabling/removing only this plugin's config entry. Replace native artifacts only while unloaded. Do not kill the shared proxy to perform routine rollback.
 
-## Candidate platform limits
-
-Version 0.1.2 has six archives using `.so` (Linux), `.dylib` (Darwin), and `.dll` (Windows). All six passed matching native CPA/store/routing acceptance; actual publication and protected rollout state is in release-status.md. Follow [platform-support.md](platform-support.md) for exact packages, pinned tools, runtime limits and disposable-native tests. Never treat a valid header/export as proof of loadability. Native CA fixtures must not be run on a personal/shared macOS or Windows machine. Monitoring is deferred.
-
 ## Native version upgrades
 
-Disabling a plugin does not prove its native library has been unmapped. Never overwrite a file CPA may still have mapped. The store installer can report a loaded-artifact lock; do not bypass it by copying onto that path.
-
-The verified 0.1.0 → 0.1.1 live upgrade used a separately checksum-verified release extracted into a **new regular file**, `quota-first-router-v0.1.1.so`, in the same platform directory. CPA 8.1.0's plugin config `store.version` was set to `0.1.1` (with matching repository/id/release-tag metadata), along with explicit shadow mode. CPA selected that versioned artifact. Verify the management listing's actual path, registered/effective-enabled fields, status version, and loaded file hash before active use. Preserve all other plugin configuration. Keep previous files and protected backups for rollback; changing desired version back is a separate controlled rollout, not permission to overwrite either file.
-
-This upgrade path was tested against CPA 8.1.0 only. For other hosts use their supported lifecycle/install procedure. A disposable test-host restart for same-version reinstall is not evidence that restarting shared production is required or safe.
+Use a new versioned regular file. Disabling a plugin does not unmap its library. Keep the previous host and plugin together outside CPA's startup cleanup path. Preserve the configured enabled state, wait for quiet traffic before restarting and verify the selected path, hashes, active holds, account flags and other plugins. If cooldown persistence is off, take a verified native checkpoint before stopping; a restart that drops a hold is not proof of recovery. Keep an untouched copy of the stopped checkpoint outside the auth directory. The matched host keeps restored, timed Codex restrictions while waiting for a model missing from the startup catalog. Older hosts may drop those restrictions when rewriting the checkpoint. Compare each account and model deadline after the live catalog loads. Do not reload an old snapshot over newer traffic or a completed recovery. Restore the original persistence setting and remove temporary checkpoint files after verification. During rollback, carry forward any newer warmup attempts before starting the old worker. See [platform support](platform-support.md) for separate release checks.
 
 ## Failure behavior
 
-- Missing/stale quota in the highest usable tier: normal CPA fallback, not a lower-tier guess.
+- Tier priority with missing/stale quota in the highest usable tier: normal CPA fallback, not a lower-tier guess.
 - Fresh quota exhaustion: excluded for that selection; lower tiers can become usable. All observed accounts exhausted: normal host no-capacity result.
 - 401/403 during quota polling: discard the snapshot. Do not refresh tokens independently or mark the account permanently disabled.
 - Other quota errors: keep the previous success until it ages out and use bounded exponential backoff plus Retry-After.
 - Past reset: refresh, not assumed quota restoration; another exhausted window still blocks.
 - Account removed/disabled or credential identity changed: invalidate/reconcile cached state; CPA filters current request candidates immediately.
 - Unsupported custom base URL/proxy format: report a fixed redacted error and delegate; never silently connect around it.
-- Another higher-priority scheduler: CPA 8.1.0 invokes that scheduler instead; this plugin's decision counters remain unchanged. Plugin priority and account tier priority are separate.
+- Another higher-priority scheduler can handle a request before this plugin sees it. Plugin priority and account tier priority are separate.
 
 ## Adding Claude later
 

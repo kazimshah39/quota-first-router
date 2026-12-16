@@ -24,13 +24,13 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupInFlight:
-			io.WriteString(w, `{"in_flight":0}`)
+		case warmupPriorityPath:
+			testWarmupHandoff(t, w, r, false)
 		case "/probe":
 			n := calls.Add(1)
 			if n == 2 {
-				raw, err := os.ReadFile(filepath.Join(dir, warmupRetryFile))
-				if err != nil || !bytes.Contains(raw, []byte(`"closed":true`)) {
+				raw, err := os.ReadFile(filepath.Join(dir, warmupLedgerFile))
+				if err != nil || bytes.Contains(raw, []byte(`"retry_pending":true`)) || !bytes.Contains(raw, []byte(`"claim":`)) {
 					t.Error("retry sent before durable claim")
 				}
 			}
@@ -66,12 +66,9 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 		e.states["a.json"] = s
 	}
 	e, w := newTestEngine(), open()
+	load(e, -time.Minute, start.Add(warmupWindow-time.Minute), 0)
 	load(e, 0, start.Add(warmupWindow), 0)
-	s := e.states["a.json"]
-	s.WarmupCycle = start.Add(-time.Minute)
-	s.WarmupWindow.idlePairStart = start
-	e.states["a.json"] = s
-	if sent, ok := w.process(context.Background(), e, e.warmupCandidates()[0]); !sent || !ok || calls.Load() != 1 {
+	if sent, ok := w.process(context.Background(), e, w.candidates(e)[0]); !sent || !ok || calls.Load() != 1 {
 		t.Fatal("first uncertain request not sent")
 	}
 	closeWorker(w)
@@ -79,9 +76,9 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 	defer func() { closeWorker(w) }()
 	assertCandidates := func(want int) []warmupCandidate {
 		t.Helper()
-		c, err := w.retryCandidates(e)
-		if err != nil || len(c) != want {
-			t.Fatalf("got %v candidates, err=%v; want %d", c, err, want)
+		c := w.candidates(e)
+		if len(c) != want {
+			t.Fatalf("got %v candidates, want %d", c, want)
 		}
 		return c
 	}
@@ -93,8 +90,7 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 	c := assertCandidates(1)[0]
 	duplicate := e.states["a.json"]
 	e.states["duplicate.json"] = duplicate
-	assertCandidates(0)
-	if w.stillReady(e, c, true) {
+	if w.stillReady(e, c) {
 		t.Fatal("duplicate identity did not block retry")
 	}
 	delete(e.states, "duplicate.json")
@@ -113,36 +109,13 @@ func TestWarmupRetryWaitsForNewEvidenceAfterRestartAndNeverSendsThird(t *testing
 
 func TestWarmupRetryRejectsUnsafeEvidence(t *testing.T) {
 	start := time.Unix(2_000_000_000, 0)
-	now := start.Add(12 * time.Minute)
-	cfg := config{WarmupModel: "gpt-test", MaxAge: 5 * time.Minute}
-	snap := warmupSnapshot(now, now.Add(warmupWindow), 0)
-	key := snap.warmupAccountKey
-	record := warmupRetryRecord{Cycle: start.Unix(), AttemptedAt: start}
-	for _, tt := range []struct {
-		name   string
-		change func(*accountState, *warmupRetryRecord)
-	}{
-		{"active since attempt", func(s *accountState, _ *warmupRetryRecord) { s.WarmupWindow.activeRead = start.Add(time.Minute) }},
-		{"quota error", func(s *accountState, _ *warmupRetryRecord) { s.LastError = "quota_http_503" }},
-		{"stale", func(s *accountState, _ *warmupRetryRecord) { s.Snapshot.ReadAt = now.Add(-3 * time.Minute) }},
-		{"spent five-hour quota", func(s *accountState, _ *warmupRetryRecord) { s.Snapshot.FiveHour.Utilization = ptrFloat(100) }},
-		{"weekly exhausted", func(s *accountState, _ *warmupRetryRecord) { s.Snapshot.Weekly.Utilization = ptrFloat(100) }},
-		{"wrong account", func(s *accountState, _ *warmupRetryRecord) { s.Snapshot.warmupAccountKey = "changed" }},
-		{"no two-sample proof", func(s *accountState, _ *warmupRetryRecord) { s.WarmupWindow.breakIdleEvidence() }},
-		{"retry already closed", func(_ *accountState, r *warmupRetryRecord) { r.Closed = true }},
-		{"expired", func(_ *accountState, r *warmupRetryRecord) { r.AttemptedAt = start.Add(-warmupRetryExpires) }},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			sample := warmupSnapshot(now, now.Add(warmupWindow), 0)
-			s := accountState{Snapshot: &sample, WarmupWindow: warmupWindowState{idlePairStart: now.Add(-time.Minute)}}
-			r := record
-			if !s.warmupRetryReady(key, r, now, cfg) {
-				t.Fatal("valid fixture rejected")
-			}
-			tt.change(&s, &r)
-			if s.warmupRetryReady(key, r, now, cfg) {
-				t.Fatal("unsafe retry allowed")
-			}
-		})
+	first := start.Add(warmupRetryDelay)
+	r := warmupRecord{Claim: start.Unix(), AttemptedAt: start.Unix(), RetryPending: true}
+	if !r.retryReady(first, first.Add(time.Minute)) || r.retryReady(first.Add(-time.Second), first.Add(time.Minute)) || r.retryReady(first, start.Add(warmupRetryExpires)) {
+		t.Fatal("invalid retry interval")
+	}
+	r.RetryPending = false
+	if r.retryReady(first, first.Add(time.Minute)) {
+		t.Fatal("reopened closed slot")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -147,6 +148,7 @@ func (h *fakeHost) List() ([]pluginapi.HostAuthFileEntry, error) { return h.entr
 func (h *fakeHost) Get(string) (json.RawMessage, error)          { return h.raw, h.err }
 
 type fakeFetcher struct {
+	plan  string
 	calls int
 	err   error
 }
@@ -155,8 +157,123 @@ func (f *fakeFetcher) Fetch(_ context.Context, c credential) (quotaSnapshot, err
 	f.calls++
 	s := readyState(20, 10).Snapshot
 	s.Identity = c.identity()
+	s.warmupAccountKey = c.warmupMemberKey()
+	s.PlanType = f.plan
 	return *s, f.err
 }
+
+func TestFreeRenewalOnRegularPoll(t *testing.T) {
+	h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex"}}, raw: json.RawMessage(`{"type":"codex","access_token":"secret","account_id":"acct"}`)}
+	f := &fakeFetcher{plan: "free"}
+	cfg, _ := decodeConfig([]byte("poll_interval: 1m"))
+	e := newEngine(h, f, cfg)
+	now := testNow
+	e.now = func() time.Time { return now }
+	req := fixtureRequest()
+	req.Candidates = req.Candidates[:1]
+	e.refreshQuota(t.Context())
+	if !e.monitor().Accounts[0].FreePlanExcluded || len(e.pick(req).ExcludeCandidates) != 1 {
+		t.Fatal("Free account should be excluded")
+	}
+	f.plan = "plus"
+	now = now.Add(time.Minute)
+	e.refreshQuota(t.Context())
+	a := e.monitor().Accounts[0]
+	if f.calls != 2 || a.FreePlanExcluded || a.Quota.PlanType != "plus" || e.pick(req).AuthID != "a" {
+		t.Fatal("a regular paid reading should remove the Free exclusion without reconfiguration")
+	}
+}
+
+func TestSignInSurvivesRosterChecks(t *testing.T) {
+	h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex", Status: "active"}}}
+	h.raw, _ = json.Marshal(map[string]string{"account_id": "acct", "access_token": testMemberToken("acct", "user", "token")})
+	cfg, _ := decodeConfig(nil)
+	e := newEngine(h, &fakeFetcher{}, cfg)
+	now := testNow
+	e.now = func() time.Time { return now }
+	replies := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reply := <-replies:
+			fmt.Fprint(w, reply)
+		default:
+			t.Error("unexpected routing check")
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv.Close()
+	e.resetCPA = &warmupCPA{endpoint: srv.URL, client: srv.Client()}
+	check := func(after time.Duration, reply, want string) {
+		t.Helper()
+		now = now.Add(after)
+		if reply != "" {
+			replies <- reply
+		}
+		e.refreshQuota(t.Context())
+		if got := e.monitor().Accounts[0].RoutingStatus; got != want || len(replies) != 0 {
+			t.Fatalf("at %v: got %q, want %q; unused replies: %d", now, got, want, len(replies))
+		}
+	}
+	check(0, `{"status":"sign_in"}`, "sign_in")
+	check(30*time.Second, "", "sign_in")
+	h.entries[0].Unavailable, h.entries[0].NextRetryAfter = true, now.Add(time.Hour)
+	check(time.Second, "", "sign_in")
+	h.entries[0].Unavailable = false
+	check(29*time.Second, `{}`, "sign_in")
+	check(time.Minute, `{"status":""}`, "")
+	check(time.Minute, `{"status":"sign_in"}`, "sign_in")
+	h.entries[0].AuthIndex = "2"
+	check(time.Second, `{}`, "")
+}
+
+func TestQuotaWorkerDeadlines(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex"}}, raw: json.RawMessage(`{}`)}
+		f := &fakeFetcher{}
+		cfg, _ := decodeConfig([]byte("poll_interval: 65s"))
+		e := newEngine(h, f, cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go e.run(ctx)
+		check := func(after time.Duration, want int) {
+			t.Helper()
+			time.Sleep(after)
+			synctest.Wait()
+			// Use the worker's lock to synchronize access to the test doubles.
+			e.refresh.Lock()
+			defer e.refresh.Unlock()
+			if f.calls != want {
+				t.Fatalf("at %v: got %d polls, want %d", time.Now(), f.calls, want)
+			}
+		}
+		check(0, 1)
+		check(64*time.Second, 1)
+		e.refresh.Lock()
+		f.err = &quotaError{code: "quota_http_429", retryAfter: 73 * time.Second}
+		e.refresh.Unlock()
+		check(time.Second, 2)
+		check(72*time.Second, 2)
+		e.refresh.Lock()
+		h.err = fmt.Errorf("roster unavailable")
+		e.refresh.Unlock()
+		check(time.Second, 2)
+		e.refresh.Lock()
+		h.err, f.err = nil, nil
+		e.refresh.Unlock()
+		check(29*time.Second, 2)
+		check(time.Second, 3)
+		e.mu.Lock()
+		s := e.states["a"]
+		s.NextRefresh = time.Time{}
+		e.states["a"] = s
+		e.mu.Unlock()
+		e.quotaWake <- struct{}{}
+		check(0, 4)
+		cancel()
+		check(2*time.Minute, 4)
+	})
+}
+
 func TestRefreshLifecycle(t *testing.T) {
 	h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex"}}, raw: json.RawMessage(`{"type":"codex","access_token":"secret","account_id":"acct"}`)}
 	f := &fakeFetcher{}

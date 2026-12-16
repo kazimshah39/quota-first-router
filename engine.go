@@ -22,28 +22,33 @@ type authHost interface {
 }
 
 type accountState struct {
-	Index        string         `json:"auth_index"`
-	Provider     string         `json:"provider"`
-	Stamp        string         `json:"-"`
-	Email        string         `json:"-"`
-	Priority     *int           `json:"-"`
-	Snapshot     *quotaSnapshot `json:"quota,omitempty"`
-	LastError    string         `json:"last_error,omitempty"`
-	NextRefresh  time.Time      `json:"next_refresh"`
-	Failures     int            `json:"consecutive_failures"`
-	resetRefresh uint64
+	Index         string         `json:"auth_index"`
+	Provider      string         `json:"provider"`
+	Stamp         string         `json:"-"`
+	Email         string         `json:"-"`
+	Priority      *int           `json:"-"`
+	Snapshot      *quotaSnapshot `json:"quota,omitempty"`
+	LastError     string         `json:"last_error,omitempty"`
+	NextRefresh   time.Time      `json:"next_refresh"`
+	Failures      int            `json:"consecutive_failures"`
+	resetRefresh  uint64
+	resetCooldown *resetCooldownProof
 
-	WarmupWindow      warmupWindowState    `json:"-"`
-	WarmupWeekly      warmupWeeklyRecovery `json:"-"`
-	WarmupCycle       time.Time            `json:"-"`
-	WarmupRecovery    bool                 `json:"-"`
-	WarmupFirstReady  time.Time            `json:"-"`
-	WarmupHandled     time.Time            `json:"-"`
-	WarmupRetryAt     time.Time            `json:"-"`
-	WarmupSentAt      time.Time            `json:"-"`
-	WarmupConfirmEnd  time.Time            `json:"-"`
-	WarmupConfirmRead time.Time            `json:"-"`
-	WarmupStatus      string               `json:"-"`
+	priorityKey         string
+	routingConfirmed    bool
+	RoutingStatus       string            `json:"routing_status,omitempty"`
+	RoutingUntil        time.Time         `json:"-"`
+	WarmupWindow        warmupWindowState `json:"-"`
+	WarmupCycle         time.Time         `json:"-"`
+	WarmupFirstReady    time.Time         `json:"-"`
+	WarmupHandled       time.Time         `json:"-"`
+	WarmupRetryAt       time.Time         `json:"-"`
+	WarmupSentAt        time.Time         `json:"-"`
+	WarmupConfirmEnd    time.Time         `json:"-"`
+	WarmupConfirmRead   time.Time         `json:"-"`
+	WarmupStatus        string            `json:"-"`
+	WarmupCooldown      time.Time         `json:"-"`
+	warmupCheckFailures int
 }
 
 type engine struct {
@@ -63,11 +68,13 @@ type engine struct {
 	warmup        *warmupWorker
 	warmupError   string
 	resetProvider *resetProvider
+	resetCPA      *warmupCPA
 	resetCtx      context.Context
 	resetTickets  map[string]resetTicket
 	resetBusy     map[string]bool
 	resetSlots    chan struct{}
 	quotaWake     chan struct{}
+	manual        manualPriority
 }
 
 func newEngine(host authHost, fetcher quotaFetcher, cfg config) *engine {
@@ -76,18 +83,48 @@ func newEngine(host authHost, fetcher quotaFetcher, cfg config) *engine {
 }
 
 func (e *engine) run(ctx context.Context) {
-	e.refreshQuota(ctx)
-	ticker := time.NewTicker(reconcileInterval)
-	defer ticker.Stop()
-	for {
+	for ctx.Err() == nil {
+		e.refreshQuota(ctx)
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			e.refreshQuota(ctx)
+		case <-time.After(e.nextWakeDelay()):
 		case <-e.quotaWake:
-			e.refreshQuota(ctx)
 		}
+	}
+}
+
+// Check the roster at least every 30s while idle, but don't round a quota
+// deadline up to the next roster check. Explicit refreshes can wake us sooner.
+func (e *engine) nextWakeDelay() time.Duration {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.listErr != "" {
+		// An overdue account cannot be polled until the roster is available.
+		return reconcileInterval
+	}
+	now, delay := e.now(), reconcileInterval
+	for _, s := range e.states {
+		delay = min(delay, s.NextRefresh.Sub(now))
+	}
+	return max(0, delay)
+}
+
+func (s *accountState) updateRosterRouting(entry pluginapi.HostAuthFileEntry, now time.Time) {
+	// CPA can keep an unexpired token active after renewal fails. Only a
+	// routing observation (or replacing this credential) can lift sign_in.
+	if s.RoutingStatus == "sign_in" {
+		return
+	}
+	// A trial is only meaningful while the original hold is still visible.
+	if entry.Unavailable && entry.NextRetryAfter.After(now) {
+		if !entry.NextRetryAfter.Equal(s.RoutingUntil) || s.RoutingStatus == "" {
+			s.RoutingStatus = "cooldown"
+			s.RoutingUntil = entry.NextRetryAfter
+		}
+	} else if !entry.Unavailable && entry.Status == "active" {
+		s.RoutingStatus = ""
+		s.RoutingUntil = time.Time{}
 	}
 }
 
@@ -134,6 +171,10 @@ func (e *engine) refreshQuota(ctx context.Context) {
 				state.carryWarmupAcrossCredentialWrite(previous)
 			}
 		}
+		state.updateRosterRouting(entry, e.now())
+		if state.RoutingStatus != "" {
+			state.priorityKey = ""
+		}
 		state.Email = monitorEmail(entry.Email)
 		priority := entry.Priority
 		state.Priority = &priority
@@ -145,6 +186,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		}
 	}
 	e.mu.Unlock()
+	e.reconcilePriority("")
 	if previousListError != "" {
 		e.observations.incident("", "roster", "recovered", e.now())
 	}
@@ -168,7 +210,9 @@ func (e *engine) refreshQuota(ctx context.Context) {
 		}
 		previousError := state.LastError
 		refreshIndex, refreshStamp, resetRefresh := state.Index, state.Stamp, state.resetRefresh
+		started := e.now()
 		snap, err := e.readQuota(ctx, entry.AuthIndex, provider)
+		reply, reported := e.observeRouting(ctx, entry.ID, refreshIndex, started, snap, state.resetCooldown)
 		if ctx.Err() != nil {
 			return
 		}
@@ -180,9 +224,19 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			e.mu.Unlock()
 			continue
 		}
+		// One post-reset read may support one clear. A failed or inconclusive
+		// read still updates quota health normally, but cannot authorize a retry.
+		previous := state
+		state.resetCooldown = nil
+		state.routingConfirmed = reported
+		if reported {
+			state.RoutingStatus, state.RoutingUntil = reply.Status, reply.Until
+		} else if state.RoutingStatus == "trial_ready" || state.RoutingStatus == "trial_running" {
+			state.RoutingStatus = "checking"
+		}
 		if err != nil {
 			state.WarmupWindow.breakIdleEvidence()
-			state.WarmupWeekly.readyRead = time.Time{}
+			state.warmupCheckFailures = 0
 			state.WarmupFirstReady = time.Time{}
 			state.WarmupCycle = time.Time{}
 			state.WarmupConfirmEnd, state.WarmupConfirmRead = time.Time{}, time.Time{}
@@ -218,8 +272,10 @@ func (e *engine) refreshQuota(ctx context.Context) {
 				e.observations.incident(entry.ID, "quota", "recovered", now)
 			}
 		}
+		state.priorityKey = e.nextPriorityKey(previous, state, now)
 		e.states[entry.ID] = state
 		e.mu.Unlock()
+		e.reconcilePriority(entry.ID)
 	}
 	if e.warmup != nil {
 		select {
@@ -246,7 +302,12 @@ func (e *engine) readQuota(ctx context.Context, index, provider string) (quotaSn
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.RequestTimeout)
 	defer cancel()
-	return e.fetcher.Fetch(ctx, cred)
+	s, err := e.fetcher.Fetch(ctx, cred)
+	s.tokenDigest = tokenDigest(cred)
+	if err != nil {
+		s = quotaSnapshot{warmupAccountKey: cred.warmupMemberKey(), tokenDigest: s.tokenDigest}
+	}
+	return s, err
 }
 
 func nextRefresh(s quotaSnapshot, now time.Time, interval time.Duration) time.Time {
@@ -308,7 +369,8 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 		return pluginapi.SchedulerPickResponse{}
 	}
 	e.mu.RLock()
-	d := choose(req, e.states, e.now(), e.cfg.MaxAge, e.cfg.weeklyPriorityWindow())
+	now := e.now()
+	d := choose(req, e.states, now, ranking{maxAge: e.cfg.MaxAge, weekly: e.cfg.weeklyPriorityWindow(), flat: e.cfg.RoutingMode == earliestReset, preferred: e.preferredLocked(now)})
 	e.mu.RUnlock()
 	e.mu.Lock()
 	e.last = d
@@ -330,18 +392,18 @@ func (e *engine) status() any {
 		accounts[id] = state
 	}
 	return struct {
-		Version                  string              `json:"version"`
-		Policy                   string              `json:"selection_policy"`
-		WeeklyResetPriorityHours weeklyPriorityHours `json:"weekly_reset_priority_hours"`
-		// Compatibility for existing diagnostic clients; not a configurable mode.
-		Mode         string                  `json:"mode"`
-		PollInterval string                  `json:"poll_interval"`
-		MaxAge       string                  `json:"max_age"`
-		Accounts     map[string]accountState `json:"accounts"`
-		ListError    string                  `json:"list_error,omitempty"`
-		LastDecision decision                `json:"last_decision"`
-		Picks        uint64                  `json:"picks"`
-		Routed       uint64                  `json:"routed"`
-		WorkerFailed bool                    `json:"worker_failed"`
-	}{buildVersion, selectionPolicy(e.cfg.WeeklyResetPriority), e.cfg.WeeklyResetPriorityHours, "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
+		Version                  string                  `json:"version"`
+		Policy                   string                  `json:"selection_policy"`
+		WeeklyResetPriorityHours weeklyPriorityHours     `json:"weekly_reset_priority_hours"`
+		RoutingMode              string                  `json:"routing_mode"`
+		Mode                     string                  `json:"mode"`
+		PollInterval             string                  `json:"poll_interval"`
+		MaxAge                   string                  `json:"max_age"`
+		Accounts                 map[string]accountState `json:"accounts"`
+		ListError                string                  `json:"list_error,omitempty"`
+		LastDecision             decision                `json:"last_decision"`
+		Picks                    uint64                  `json:"picks"`
+		Routed                   uint64                  `json:"routed"`
+		WorkerFailed             bool                    `json:"worker_failed"`
+	}{buildVersion, e.cfg.selectionPolicy(), e.cfg.WeeklyResetPriorityHours, e.cfg.RoutingMode, "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
 }

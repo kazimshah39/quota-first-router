@@ -72,7 +72,7 @@ func TestManagedResetBoundToAccountAndCredit(t *testing.T) {
 			if withdrawn.Load() {
 				status = "redeemed"
 			}
-			fmt.Fprintf(w, `{"available_count":2,"credits":[{"id":"pinned-credit","status":%q,"reset_type":"codex_rate_limits","expires_at":"2099-01-01T00:00:00Z"},{"id":"other-credit","status":"available","reset_type":"codex_rate_limits"}]}`, status)
+			fmt.Fprintf(w, `{"available_count":2,"credits":[{"id":"pinned-credit","status":%q,"reset_type":"codex_rate_limits","expires_at":"2099-01-01T00:00:00Z"},{"id":"other-credit","status":"available","reset_type":"codex_rate_limits"},{"id":"expired-credit","status":"available","expires_at":"2020-01-01T00:00:00Z"},{"id":"retired-credit","status":"redeemed"},{"id":"private-credit","status":"private-upstream-detail"}]}`, status)
 		case "/bank/consume":
 			posts.Add(1)
 			var req struct {
@@ -113,7 +113,7 @@ func TestManagedResetBoundToAccountAndCredit(t *testing.T) {
 		t.Helper()
 		r := p.management(pluginapi.ManagementRequest{Method: http.MethodGet, Path: resetCreditsPath, Query: url.Values{"auth_index": {index}, "observed_at": {fmt.Sprint(observed)}}})
 		var value resetActionResult
-		if err := json.Unmarshal(r.Body, &value); err != nil || strings.Contains(string(r.Body), "pinned-credit") {
+		if err := json.Unmarshal(r.Body, &value); err != nil || strings.Contains(string(r.Body), "-credit\"") || strings.Contains(string(r.Body), "private-upstream-detail") {
 			t.Fatalf("unsafe check response: %s", r.Body)
 		}
 		return r.StatusCode, value
@@ -132,6 +132,13 @@ func TestManagedResetBoundToAccountAndCredit(t *testing.T) {
 		status, checked := get(now.UnixMilli())
 		if status != 200 || checked.Code != "ready" || checked.Count == nil || *checked.Count != 2 || checked.Ticket == "" {
 			t.Fatalf("check failed: %d %+v", status, checked)
+		}
+		if checked.Credits == nil || len(*checked.Credits) != 5 {
+			t.Fatalf("missing per-credit rows: %+v", checked.Credits)
+		}
+		rows := *checked.Credits
+		if !rows[0].UseNext || rows[0].ExpiresAt == nil || rows[1].UseNext || rows[1].ExpiresAt != nil || rows[2].Status != "expired" || rows[3].Status != "redeemed" || rows[4].Status != "unknown" {
+			t.Fatalf("wrong credit row details: %+v", rows)
 		}
 		return checked.Ticket
 	}

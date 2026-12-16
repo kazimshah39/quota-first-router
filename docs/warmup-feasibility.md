@@ -1,6 +1,6 @@
 # Codex reset warmup: feasibility results
 
-The worker sends a small, cancelable Codex request independently of CPA's scheduler. It uses the same credential and outbound proxy policy as quota polling. CPA management calls are read-only, for eligibility and the standalone in-flight count. The former CPA credential-verification path was replaced because it records results in shared account state. Warmup is off by default.
+The worker sends a small, cancelable Codex request independently of CPA's scheduler. It uses the same credential and outbound proxy policy as quota polling. The matched standalone CPA build provides a loopback-only account handoff. The worker can warm one account while another is serving traffic. A new normal request may wait at most three seconds for the chosen account. See `host/README.md` for building the matched pair. The former CPA credential-verification path was replaced because it records results in shared account state. Warmup is off by default.
 
 ## Native host test
 
@@ -30,4 +30,6 @@ The native ABI starts a background call with no host-issued request context. The
 
 ## Current isolation checks
 
-`--warmup-probe feature` exercises active → reset → idle → warmup → confirmed timer for two members of the same Team workspace with no reported credit balance, checking one separate claim for each member. It also checks that the short prompt has no token cap. `--warmup-probe safe-failure` holds a synthetic warmup while a normal request finishes on the same account, then returns a warmup-only 429 and checks that normal requests still use that account with unchanged cooldowns. The standalone CPA counter is a snapshot; it is checked before dispatch, not a lock on new user work.
+`--warmup-probe feature` exercises active → reset → idle → warmup → confirmed timer for two members of the same Team workspace with no reported credit balance, checking one separate claim for each member. It also checks that the short prompt has no token cap. `--warmup-probe safe-failure` gives warmup the first turn, then returns a synthetic warmup-only 429. The waiting normal request and future requests still use the same account with unchanged cooldowns. `--warmup-probe priority` checks that B waits while it already has a stream, warms while A is still streaming, and lets the next request through on B when the stalled probe ends. It also checks that A can serve another request without waiting. The standalone aggregate CPA counter was a snapshot; the older router used it instead of a handoff.
+
+`--warmup-probe upgrade` starts with a populated member journal and checks that startup does not repeat either claim. This is a restart test, not a runtime migration. `--early-recovery` leaves warmup off. The fake provider reports a weekly block, then an early refill. A normally selected request completes while another uses an alternative. A second member refuses the request and stays blocked. The fixture verifies that no extra prompt or redemption went upstream. See the [matched build](../host/README.md) for commands.

@@ -47,7 +47,11 @@ func TestRuntimeProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := public.Metadata.ConfigFields
-	if len(fields) != 3 || fields[0].Name != "weekly_reset_priority" || fields[1].Name != "weekly_reset_priority_hours" || fields[2].Name != "warmup_after_reset" {
+	if len(fields) != 4 || fields[0].Name != "routing_mode" || fields[0].Type != pluginapi.ConfigFieldTypeEnum || fields[0].Default != tierPriority || strings.Join(fields[0].EnumValues, ",") != "tier_priority,earliest_reset" {
+		t.Fatalf("unexpected mode field: %+v", fields)
+	}
+	fields = fields[1:]
+	if fields[0].Name != "weekly_reset_priority" || fields[1].Name != "weekly_reset_priority_hours" || fields[2].Name != "warmup_after_reset" {
 		t.Fatalf("unexpected drawer fields: %+v", fields)
 	}
 	if fields[1].Type != pluginapi.ConfigFieldTypeInteger || fields[1].Default != float64(12) {

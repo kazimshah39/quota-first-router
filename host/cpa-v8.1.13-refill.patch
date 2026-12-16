@@ -1,0 +1,1783 @@
+diff --git a/internal/api/handlers/management/warmup_priority.go b/internal/api/handlers/management/warmup_priority.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..a80101ca003c4a8e7a4e6fa361436e3dfb1219f4
+--- /dev/null
++++ b/internal/api/handlers/management/warmup_priority.go
+@@ -0,0 +1,53 @@
++package management
++
++import (
++	"net"
++	"net/http"
++
++	"github.com/gin-gonic/gin"
++	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
++)
++
++func (h *Handler) CodexQuota(c *gin.Context) {
++	host, _, err := net.SplitHostPort(c.Request.RemoteAddr)
++	if err != nil || !net.ParseIP(host).IsLoopback() {
++		c.AbortWithStatus(http.StatusForbidden)
++		return
++	}
++	c.Header("Cache-Control", "no-store")
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++	var q coreauth.CodexQuotaRead
++	if c.ShouldBindJSON(&q) != nil || q.AuthID == "" || q.AuthIndex == "" {
++		c.AbortWithStatus(http.StatusBadRequest)
++		return
++	}
++	c.JSON(http.StatusOK, h.authManager.ObserveCodexQuota(q))
++}
++
++// WarmupPriority is a local-only, authenticated handoff. It never starts an
++// upstream request, changes account health, or returns credential material.
++func (h *Handler) WarmupPriority(c *gin.Context) {
++	host, _, err := net.SplitHostPort(c.Request.RemoteAddr)
++	ip := net.ParseIP(host)
++	if err != nil || ip == nil || !ip.IsLoopback() {
++		c.JSON(http.StatusForbidden, gin.H{"code": "unavailable"})
++		return
++	}
++	var req struct {
++		coreauth.WarmupPriorityTarget
++		Action string `json:"action"`
++		Grant  string `json:"grant"`
++	}
++	c.Header("Cache-Control", "no-store")
++	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
++	if c.ShouldBindJSON(&req) != nil || len(req.Grant) > 128 || (req.Action != "acquire" && req.Action != "commit" && req.Action != "release") {
++		c.JSON(http.StatusBadRequest, gin.H{"code": "invalid_request"})
++		return
++	}
++	code, grant := h.authManager.WarmupPriority(req.Action, req.WarmupPriorityTarget, req.Grant)
++	if grant == "" {
++		c.JSON(http.StatusOK, gin.H{"code": code})
++		return
++	}
++	c.JSON(http.StatusOK, gin.H{"code": code, "grant": grant})
++}
+diff --git a/internal/api/server.go b/internal/api/server.go
+index 5a4977290243bd506aef88414de8048c650d312c..dadac4a93ae5e229dbad4a2ec7768ef9b2c297f5 100644
+--- a/internal/api/server.go
++++ b/internal/api/server.go
+@@ -202,6 +202,10 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
+ 	// Add middleware
+ 	engine.Use(logging.GinLogrusLogger())
+ 	engine.Use(logging.CPATraceIDMiddleware())
++	engine.Use(func(c *gin.Context) {
++		c.Request = c.Request.WithContext(auth.WithWarmupRequestBudget(c.Request.Context()))
++		c.Next()
++	})
+ 	engine.Use(s.maxRequestBodyBytesMiddleware())
+ 
+ 	// Add request logging middleware before recovery and extra middleware so that
+diff --git a/internal/api/server_management_v8.go b/internal/api/server_management_v8.go
+index 1dff61eb154a2fcdd9eb7f67d301fa6c44b78d1f..db2bb7e8b671eca1808473ba8cb91ab2d8f6c072 100644
+--- a/internal/api/server_management_v8.go
++++ b/internal/api/server_management_v8.go
+@@ -54,6 +54,8 @@ func (s *Server) registerManagementV8Routes() {
+ 	v8.GET("/observability/usage/api-keys", s.mgmt.GetAPIKeyUsage)
+ 	v8.GET("/observability/usage/queue", s.mgmt.GetUsageQueue)
+ 	v8.GET("/observability/requests/in-flight", s.mgmt.GetInFlightRequests)
++	v8.POST("/routing/warmup-priority", s.mgmt.WarmupPriority)
++	v8.POST("/routing/codex-quota", s.mgmt.CodexQuota)
+ 
+ 	v8.GET("/credentials", s.mgmt.ListAuthFiles)
+ 	v8.POST("/credentials", s.mgmt.UploadAuthFileV8)
+diff --git a/internal/pluginhost/scheduler.go b/internal/pluginhost/scheduler.go
+index b7a52f49c42be4b21d8b5072ac96504b465edc0d..b196dbeac51d9f766a2352dfb9e1bf39e2930525 100644
+--- a/internal/pluginhost/scheduler.go
++++ b/internal/pluginhost/scheduler.go
+@@ -204,6 +204,21 @@ func (h *Host) pickFromSchedulerRecord(ctx context.Context, record capabilityRec
+ }
+ 
+ func buildSchedulerSubRequest(record capabilityRecord, req pluginapi.SchedulerPickRequest, remainingCandidates []pluginapi.SchedulerAuthCandidate) pluginapi.SchedulerPickRequest {
++	if record.id != "quota-first-router" {
++		filtered := make([]pluginapi.SchedulerAuthCandidate, 0, len(remainingCandidates))
++		for _, candidate := range remainingCandidates {
++			if candidate.Attributes["qfr_trial"] == "1" {
++				continue
++			}
++			if _, ok := candidate.Attributes["qfr_member"]; ok {
++				candidate.Attributes = cloneStringMap(candidate.Attributes)
++				delete(candidate.Attributes, "qfr_member")
++				delete(candidate.Attributes, "qfr_model")
++			}
++			filtered = append(filtered, candidate)
++		}
++		remainingCandidates = filtered
++	}
+ 	offeredCandidates := remainingCandidates
+ 	if !schedulerWantsAcrossPriorities(record.plugin.Capabilities) {
+ 		offeredCandidates = highestPrioritySchedulerCandidates(remainingCandidates)
+diff --git a/sdk/api/handlers/handlers.go b/sdk/api/handlers/handlers.go
+index 21527c9d0d9238cdbe24803f3ba9f76501f8506f..3b7bfe43b98c327e6c9ee092fc3db5faaf3803bb 100644
+--- a/sdk/api/handlers/handlers.go
++++ b/sdk/api/handlers/handlers.go
+@@ -708,6 +708,7 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
+ 			parentCtx = logging.WithRequestID(parentCtx, requestID)
+ 		}
+ 	}
++	parentCtx = coreauth.InheritWarmupRequestBudget(parentCtx, requestCtx)
+ 	newCtx, cancel := context.WithCancel(parentCtx)
+ 
+ 	endpoint := ""
+diff --git a/sdk/api/handlers/openai/openai_responses_websocket.go b/sdk/api/handlers/openai/openai_responses_websocket.go
+index 4d9fca65a803b746f8064ed2775269cb0883a172..6119a6733ca212d408a933800a595839c50dac94 100644
+--- a/sdk/api/handlers/openai/openai_responses_websocket.go
++++ b/sdk/api/handlers/openai/openai_responses_websocket.go
+@@ -1074,7 +1074,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
+ 		var completedPendingToolCallIDs []string
+ 		var forwardErrMsg *interfaces.ErrorMessage
+ 
+-		turnExecutionParent := coreauth.WithFreshRequestContinuitySession(executionParent)
++		turnExecutionParent := coreauth.WithFreshWarmupRequestBudget(coreauth.WithFreshRequestContinuitySession(executionParent))
+ 		for {
+ 			lastAttemptedAuthID = pinnedAuthID
+ 			attemptedUpstreamMode = responsesWebsocketUpstreamModeUnknown
+diff --git a/sdk/cliproxy/auth/conductor.go b/sdk/cliproxy/auth/conductor.go
+index 0d5d92483363a5fa4136a6f3f9c6d5b079642cea..4ec41634d3561b40f5df16e2359516c5dcb5acff 100644
+--- a/sdk/cliproxy/auth/conductor.go
++++ b/sdk/cliproxy/auth/conductor.go
+@@ -209,6 +209,7 @@ type resultPolicyHolder struct {
+ type Manager struct {
+ 	lazyAntigravityCatalog    func(context.Context, string)
+ 	inFlightTracker           *inFlightTracker
++	warmupGate                warmupPriorityGate
+ 	store                     Store
+ 	cooldownStore             CooldownStateStore
+ 	pendingCooldownStateStore CooldownStateStore
+diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
+index 596ca15b40ec9f0352442129cdeb93bde84f297a..6864f5cd721511d40e31a409c0d7cf777ea88497 100644
+--- a/sdk/cliproxy/auth/conductor_cooldown.go
++++ b/sdk/cliproxy/auth/conductor_cooldown.go
+@@ -670,6 +670,13 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
+ 			}
+ 			auth.LastError = cloneError(record.LastError)
+ 		}
++		// A restored model projection can already have marked this credential
++		// unavailable. Match the exact outer error and deadline, not UpdatedAt.
++		if record.CodexHoldMember != "" && record.CodexHoldMember == codexWarmupMember(auth) &&
++			codexWindowMinutes(auth, now) != 0 && auth.Quota.NextRecoverAt.Equal(record.Quota.NextRecoverAt) &&
++			record.LastError != nil && auth.LastError.Message == record.LastError.Message && (auth.refill.member == "" || auth.refill.member == record.CodexHoldMember) {
++			auth.refill = codexRefill{member: record.CodexHoldMember, until: auth.Quota.NextRecoverAt, spent: record.CodexTrialSpent || auth.refill.spent}
++		}
+ 		return true
+ 	}
+ 
+@@ -804,6 +811,9 @@ func (m *Manager) restoreCooldownRecordLocked(record CooldownStateRecord, now ti
+ 			state.NextRetryAfter = state.credentialQuotaShadow.NextRetryAfter
+ 		}
+ 	}
++	if auth.Provider == "codex" && !registry.GetGlobalRegistry().ClientSupportsModel(authID, model) {
++		state.awaitingCatalog = true
++	}
+ 	auth.forceCooldownSeeded = true
+ 	auth.Generation++
+ 	if updatedAt.After(auth.UpdatedAt) {
+@@ -1476,6 +1486,10 @@ func (m *Manager) cooldownStateRecordsForAuthLocked(auth *Auth, now time.Time) [
+ 	coolingDisabled := m.cooldownDisabledForAuth(auth)
+ 	records := make([]CooldownStateRecord, 0, 1+len(auth.ModelStates))
+ 	if record, ok := authCooldownStateRecord(auth, now); ok && (!coolingDisabled || isForceCooldownRecordAt(record, now)) {
++		if codexWindowMinutes(auth, now) != 0 {
++			record.CodexHoldMember = auth.refill.member
++			record.CodexTrialSpent = auth.refill.spent
++		}
+ 		records = append(records, record)
+ 	}
+ 	for model, state := range auth.ModelStates {
+@@ -1502,7 +1516,7 @@ func cooldownStateRecordsEqual(a, b []CooldownStateRecord) bool {
+ }
+ 
+ func cooldownStateRecordEqual(a, b CooldownStateRecord) bool {
+-	if a.CredentialQuotaPropagated != b.CredentialQuotaPropagated {
++	if a.CodexHoldMember != b.CodexHoldMember || a.CodexTrialSpent != b.CodexTrialSpent || a.CredentialQuotaPropagated != b.CredentialQuotaPropagated {
+ 		return false
+ 	}
+ 	if a.Provider != b.Provider ||
+@@ -1927,12 +1941,12 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
+ 
+ 		isDisabled := auth.Disabled || auth.Status == StatusDisabled
+ 		if result.Success {
+-			if result.OperatorVerify && result.CompletedResponse && !result.SkipQuotaObservation &&
++			if (result.OperatorVerify || m.completedRefillLocked(ctx, auth, result, now)) && result.CompletedResponse && !result.SkipQuotaObservation &&
+ 				!isDisabled && !wasTerminalUnauthorized &&
+ 				!retainModelCooldown && !retainAuthCooldown && !retainCredentialRetry && !retainCredentialQuota &&
+ 				auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(now) {
+-				// A completed, operator-triggered account-pinned verify dispatched after the
+-				// credential_quota cooldown was recorded proves the quota is available again.
++				// Both paths require a completed response after the original block.
++				auth.refill = codexRefill{}
+ 				releaseCredentialQuota(auth, auth.Clone(), now, false)
+ 				releasedCredentialQuota = true
+ 			}
+@@ -2626,6 +2640,11 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
+ 			scheduleUnauthorizedRefresh = true
+ 		}
+ 
++		if !result.Success && result.CredentialScope && codexWindowMinutes(auth, now) != 0 && result.Error != nil && result.Error.HTTPStatus == 429 && result.Error.Message == auth.LastError.Message {
++			auth.refill = codexRefill{member: codexWarmupMember(auth), spent: auth.refill.spent && auth.refill.until.After(now), until: auth.Quota.NextRecoverAt}
++		} else if auth.refill.owner == result.ExecutionSeq {
++			auth.refill.owner = 0
++		}
+ 		auth.Generation++
+ 		auth.UpdatedAt = now
+ 
+@@ -3025,6 +3044,7 @@ func resetModelState(state *ModelState, now time.Time) {
+ 	state.LastError = nil
+ 	applyCooldownFields(&state.Quota, QuotaState{})
+ 	state.cooldownRecordedSeq = 0
++	state.awaitingCatalog = false
+ 	state.forceCooldownUntil = time.Time{}
+ 	state.quotaForceCooldownUntil = time.Time{}
+ 	state.nonQuotaCooldownUntil = time.Time{}
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 85027fcb22bf2c3a670e329f1ad20103f7f2f182..20e3196f922d4012882191bc455dbb63fa9a8348 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -423,6 +423,7 @@ func isOpenAIImageExecutionOptions(opts cliproxyexecutor.Options) bool {
+ }
+ 
+ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
++	ctx = WithWarmupRequestBudget(ctx)
+ 	scope := m.beginInFlight("")
+ 	defer func() { scope.end() }()
+ 	ctx = cliproxyexecutor.WithRequestProxyURL(ctx, opts.ProxyURL)
+@@ -698,6 +699,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
+ // ExecuteStream performs a streaming execution using the configured selector and executor.
+ // It supports multiple providers for the same model and round-robins the starting provider per model.
+ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (result *cliproxyexecutor.StreamResult, err error) {
++	ctx = WithWarmupRequestBudget(ctx)
+ 	scope := m.beginInFlight("")
+ 	defer func() {
+ 		if scope != nil {
+@@ -1650,7 +1652,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			pickOpts = withHomeAuthCount(pickOpts, homeAuthCount)
+ 			pickOpts = withHomeExcludedAuthIDs(pickOpts, tried)
+ 		}
+-		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
++		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(context.WithValue(ctx, refillSelectionKey{}, true), providers, routeModel, pickOpts, tried)
+ 		if errPick == nil {
+ 			updateInFlightScopeProvider(ctx, provider)
+ 		}
+@@ -1660,6 +1662,14 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			}
+ 			return cliproxyexecutor.Response{}, errPick
+ 		}
++		admitted, errAdmission := m.admitWarmupPriority(ctx, auth, routeModel, pickOpts, pinnedAuthIDFromMetadata(opts.Metadata) == "")
++		if errAdmission != nil {
++			return cliproxyexecutor.Response{}, errAdmission
++		}
++		if !admitted {
++			tried[auth.ID] = struct{}{}
++			continue
++		}
+ 
+ 		keepaliveForProvider := isAntigravityKeepalive && canonicalSchedulingProvider(provider) == "antigravity"
+ 		setAntigravityKeepaliveMetadata(&opts, keepaliveForProvider)
+@@ -1676,7 +1686,12 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 		execCtx = coreusage.WithSelectionID(execCtx, selectionIDFromOptions(pickOpts))
+ 		execCtx = m.newUpstreamAttemptContext(execCtx)
+ 
++		trial := auth.refillOffer
++		execCtx = withRefillOffer(execCtx, auth)
+ 		models, pooled, aliasResult, routing := m.preparedExecutionModelsWithAliasForRequest(execCtx, auth, routeModel, pickOpts.Headers)
++		if trial && len(models) > 0 {
++			models = models[:1]
++		}
+ 		if len(models) == 0 {
+ 			continue
+ 		}
+@@ -1741,7 +1756,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 		}
+ 		executor = executorForAuth(executor, auth)
+ 		var authErr error
+-		didRefreshOnUnauthorized := false
++		didRefreshOnUnauthorized := trial
+ 		for _, upstreamModel := range models {
+ 			execCtx = m.newUpstreamAttemptContext(execCtx)
+ 			resultModel := m.stateModelForExecution(auth, routeModel, upstreamModel, pooled)
+@@ -1802,6 +1817,9 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			execCtx = refreshExecCtx(withUpstreamAttemptProvider(syncMetadataSessionToContext(execCtx, execOpts.Metadata), provider))
+ 			executionSeq := m.nextExecutionSeq()
+ 			startExec := time.Now()
++			if trial && errIntercept == nil && !m.claimRefill(execCtx, auth, routeModel, resultModel, execOpts.Headers, executionSeq) {
++				break
++			}
+ 			var preRefreshExecErr error
+ 			var resp cliproxyexecutor.Response
+ 			errExec := errIntercept
+@@ -2007,6 +2025,14 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
+ 			}
+ 			return cliproxyexecutor.Response{}, errPick
+ 		}
++		admitted, errAdmission := m.admitWarmupPriority(ctx, auth, routeModel, pickOpts, false)
++		if errAdmission != nil {
++			return cliproxyexecutor.Response{}, errAdmission
++		}
++		if !admitted {
++			tried[auth.ID] = struct{}{}
++			continue
++		}
+ 
+ 		entry := logEntryWithRequestID(ctx)
+ 		debugLogAuthSelection(entry, auth, provider, routeModel)
+@@ -2375,7 +2401,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 				provider = selection.Provider
+ 			}
+ 		} else {
+-			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
++			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(context.WithValue(ctx, refillSelectionKey{}, true), providers, routeModel, pickOpts, tried)
+ 			if errPick == nil {
+ 				updateInFlightScopeProvider(ctx, provider)
+ 			}
+@@ -2468,6 +2494,18 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 		if homeMode {
+ 			setAntigravityKeepaliveMetadata(&pickOpts, keepaliveForProvider)
+ 		}
++
++		if !homeMode {
++			admitted, errAdmission := m.admitWarmupPriority(ctx, auth, routeModel, pickOpts, pinnedAuthIDFromMetadata(opts.Metadata) == "")
++			if errAdmission != nil {
++				return nil, errAdmission
++			}
++			if !admitted {
++				tried[auth.ID] = struct{}{}
++				continue
++			}
++		}
++
+ 		entry := logEntryWithRequestID(ctx)
+ 		debugLogAuthSelection(entry, auth, provider, routeModel)
+ 		if selection != nil {
+@@ -2507,6 +2545,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 		}
+ 		execCtx = m.newUpstreamAttemptContext(execCtx)
+ 		models, pooled, aliasResult, routing := m.executionModelCandidatesWithAlias(auth, routeModel)
++		execCtx = withRefillOffer(execCtx, auth)
+ 		// Home owns dispatched credential availability; only local selections need state filtering.
+ 		if selection == nil {
+ 			models = m.filterExecutionModelsForRequest(execCtx, auth, routeModel, models, pooled, pickOpts.Headers)
+@@ -4617,6 +4656,16 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
+ 	if errModel != nil {
+ 		return auth, errModel
+ 	}
++	if !m.HomeEnabled() {
++		if member := codexWarmupMember(auth); member != "" {
++			g := &m.warmupGate
++			_, errAdmission := g.enter(ctx, member, false)
++			defer func() { g.mu.Lock(); g.decrement(member); g.mu.Unlock() }()
++			if errAdmission != nil {
++				return auth, errAdmission
++			}
++		}
++	}
+ 	verifyModel := routeModel
+ 	if candidates, _, _, _ := m.executionModelCandidatesWithAlias(auth, routeModel); len(candidates) > 0 && strings.TrimSpace(candidates[0]) != "" {
+ 		verifyModel = strings.TrimSpace(candidates[0])
+@@ -4739,7 +4788,9 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
+ 
+ 	for {
+ 		activeVerifyAuth.Store(auth)
+-		streamRes, errStream := executor.ExecuteStream(verifyRefreshCtx(execCtx), auth, req, opts)
++		streamCtx := verifyRefreshCtx(execCtx)
++		streamRes, errStream := executor.ExecuteStream(streamCtx, auth, req, opts)
++		streamRes = m.trackWarmupStream(streamCtx, auth, streamRes)
+ 		syncVerifyAuth()
+ 		if errStream != nil {
+ 			if errors.Is(errStream, errVerifyCredentialRemoved) {
+diff --git a/sdk/cliproxy/auth/conductor_inflight.go b/sdk/cliproxy/auth/conductor_inflight.go
+index 45cbd6a949ffa7913cc99cc4b96b07c2498a1f45..656c3ee7e28dce5df36e35744e63bd6a6b58307c 100644
+--- a/sdk/cliproxy/auth/conductor_inflight.go
++++ b/sdk/cliproxy/auth/conductor_inflight.go
+@@ -38,6 +38,10 @@ type inFlightScope struct {
+ 	tracker  *inFlightTracker
+ 	provider string
+ 	done     sync.Once
++	// Owned by the execution loop until scope handoff to stream cleanup.
++	warmupGate    *warmupPriorityGate
++	warmupMembers map[string]bool
++	refillDone    []func()
+ }
+ 
+ // setProvider updates the provider attribution of an in-flight scope without
+@@ -67,6 +71,16 @@ func (s *inFlightScope) end() {
+ 		return
+ 	}
+ 	s.done.Do(func() {
++		for _, done := range s.refillDone {
++			done()
++		}
++		if g := s.warmupGate; g != nil {
++			g.mu.Lock()
++			for member := range s.warmupMembers {
++				g.decrement(member)
++			}
++			g.mu.Unlock()
++		}
+ 		t := s.tracker
+ 		t.mu.Lock()
+ 		defer t.mu.Unlock()
+diff --git a/sdk/cliproxy/auth/conductor_lifecycle.go b/sdk/cliproxy/auth/conductor_lifecycle.go
+index 5f4327608b738edac604d7670ab23a24e1529517..2646c620f6570989c9c907bdc6e39dc9c6c04ca3 100644
+--- a/sdk/cliproxy/auth/conductor_lifecycle.go
++++ b/sdk/cliproxy/auth/conductor_lifecycle.go
+@@ -904,6 +904,11 @@ func (m *Manager) updateInternalLockedWithOptions(ctx context.Context, base, aut
+ 			cooldownStateChanged = true
+ 		}
+ 	}
++	// Keep only the provenance and spent bit across same-member updates.
++	auth.refill = codexRefill{}
++	if existing.refill.member != "" && existing.refill.member == codexWarmupMember(auth) && existing.Quota.NextRecoverAt.Equal(auth.Quota.NextRecoverAt) && codexWindowMinutes(auth, now) != 0 {
++		auth.refill = codexRefill{member: existing.refill.member, until: auth.Quota.NextRecoverAt, spent: existing.refill.spent}
++	}
+ 	if existing.Generation >= auth.Generation {
+ 		auth.Generation = existing.Generation + 1
+ 	}
+diff --git a/sdk/cliproxy/auth/conductor_refill.go b/sdk/cliproxy/auth/conductor_refill.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..9e85db472e0b7a0bbb49484d0b98e49125ee8e60
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_refill.go
+@@ -0,0 +1,274 @@
++package auth
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++)
++
++// CodexQuotaRead is sent by the local quota worker, never by the scheduler.
++// Only explicit, unambiguous standard windows are eligible evidence.
++type CodexQuotaRead struct {
++	WarmupPriorityTarget
++	Started  time.Time    `json:"started"`
++	Read     time.Time    `json:"read"`
++	Five     *CodexWindow `json:"five"`
++	Week     *CodexWindow `json:"week"`
++	Usable   bool         `json:"usable"`
++	Capture  bool         `json:"capture"`
++	Redeemed string       `json:"redeemed"`
++}
++type CodexWindow struct {
++	Used float64 `json:"used"`
++	End  int64   `json:"end"`
++}
++type CodexRouting struct {
++	Status string    `json:"status"`
++	Until  time.Time `json:"until"`
++	Guard  string    `json:"guard,omitempty"`
++}
++
++// All fields live under Manager.mu. Only the hold identity and spent bit
++// survive persistence. Reads and trial authority never survive a restart.
++type codexRefill struct {
++	member                      string
++	generation                  uint64
++	first, last, expires, until time.Time
++	spent                       bool
++	owner                       uint64
++}
++
++func codexWindowMinutes(a *Auth, now time.Time) int {
++	if a == nil || a.Provider != "codex" || !a.Quota.Exceeded || a.Quota.Reason != "credential_quota" || !a.Quota.NextRecoverAt.After(now) || a.LastError == nil || a.LastError.HTTPStatus != 429 {
++		return 0
++	}
++	var body struct {
++		Error struct {
++			Type    string `json:"type"`
++			Code    string `json:"code"`
++			End     int64  `json:"resets_at"`
++			Minutes int    `json:"limit_window_minutes"`
++		} `json:"error"`
++	}
++	if json.Unmarshal([]byte(a.LastError.Message), &body) != nil {
++		return 0
++	}
++	e := body.Error
++	if e.Type != "usage_limit_reached" || e.Code != "" && e.Code != "usage_limit_reached" || e.End != a.Quota.NextRecoverAt.Unix() || (e.Minutes != 300 && e.Minutes != 10080) {
++		return 0
++	}
++	return e.Minutes
++}
++
++func (m *Manager) refillEligibleLocked(a *Auth, now time.Time) bool {
++	if codexWindowMinutes(a, now) == 0 || !a.Quota.NextRecoverAt.Equal(a.refill.until) || a.refill.member == "" || a.refill.member == warmupUnknownMember || a.refill.member != codexWarmupMember(a) ||
++		isAuthDisabled(a) || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || hasRejectedActiveAccessToken(a) || a.Attributes["runtime_only"] == "true" || a.Attributes["base_url"] != "" || authMetadataString(a, "base_url") != "" ||
++		effectiveCredQuotaForceUntil(a).After(now) || effectiveAuthForceUntil(a).After(now) || a.quotaForceCooldownUntil.After(now) || a.nonQuotaCooldownUntil.After(now) || a.credentialRetryAfter.After(now) || a.nonAuthCredentialRetryAfter.After(now) {
++		return false
++	}
++	if expiry, ok := a.OuterExpirationTime(); ok && !expiry.After(now) {
++		return false
++	}
++	for id, b := range m.auths {
++		if id != a.ID && !b.Disabled && codexWarmupMember(b) == a.refill.member {
++			return false
++		}
++	}
++	return true
++}
++
++func (a *Auth) refillReady(now time.Time) bool {
++	r := a.refill
++	return !r.spent && r.generation == a.Generation && r.expires.After(now)
++}
++
++func (a *Auth) refillGuard() string {
++	return fmt.Sprintf("%d:%d:%d:%d", a.RegistrationEpoch, a.CredentialVersion, a.Generation, a.Quota.NextRecoverAt.UnixNano())
++}
++
++// ObserveCodexQuota never initiates a request. A confirmed manual redemption
++// carries the pre-redemption guard; otherwise only a real execution can lift a hold.
++func (m *Manager) ObserveCodexQuota(q CodexQuotaRead) CodexRouting {
++	var changed *Auth
++	unlock := func() {}
++	if q.Redeemed != "" {
++		unlock = m.lockAuthMutation(q.AuthID)
++	}
++	m.mu.Lock()
++	now := time.Now()
++	defer func() {
++		m.mu.Unlock()
++		unlock()
++		if changed != nil {
++			if m.scheduler != nil {
++				m.scheduler.upsertAuth(changed)
++			}
++			m.applyAuthRegistryProjections(changed, now)
++			m.persistCooldownStates(context.Background())
++		}
++	}()
++	a := m.auths[q.AuthID]
++	if a == nil || a.Index != q.AuthIndex || a.Provider != "codex" || isAuthDisabled(a) {
++		return CodexRouting{Status: "unavailable"}
++	}
++	if a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || hasRejectedActiveAccessToken(a) {
++		return CodexRouting{Status: "sign_in"}
++	}
++	if expiry, ok := a.OuterExpirationTime(); ok && !expiry.After(now) {
++		return CodexRouting{Status: "sign_in"}
++	}
++	digest := sha256.Sum256([]byte(authAccessToken(a)))
++	if q.Member == "" || q.Member != codexWarmupMember(a) || hex.EncodeToString(digest[:]) != q.TokenDigest {
++		return CodexRouting{Status: "unavailable"}
++	}
++	if !m.refillEligibleLocked(a, now) {
++		if a.Unavailable && a.NextRetryAfter.After(now) {
++			return CodexRouting{Status: "cooldown", Until: a.NextRetryAfter}
++		}
++		if a.Unavailable && a.NextRetryAfter.IsZero() {
++			return CodexRouting{Status: "unavailable"}
++		}
++		return CodexRouting{}
++	}
++	out := CodexRouting{Status: "cooldown", Until: a.Quota.NextRecoverAt}
++	r := &a.refill
++	if q.Capture {
++		if r.owner == 0 {
++			out.Guard = a.refillGuard()
++		}
++		return out
++	}
++	if !q.Read.IsZero() && !q.Read.After(r.last) {
++		return out
++	}
++	w := q.Five
++	if codexWindowMinutes(a, now) == 10080 {
++		w = q.Week
++	}
++	usable := q.Usable && w != nil && q.Started.After(a.UpdatedAt) && !q.Read.Before(q.Started) && !now.Before(q.Read) && now.Sub(q.Started) < 2*time.Minute
++	for _, v := range []*CodexWindow{q.Five, q.Week} {
++		if v != nil && (v.Used < 0 || v.Used >= 100 || v.End <= now.Unix()) {
++			usable = false
++		}
++	}
++	if !usable {
++		r.first, r.expires = time.Time{}, time.Time{}
++		if r.owner != 0 {
++			r.owner = 0
++		}
++		return out
++	}
++	if q.Redeemed != "" && r.owner == 0 && q.Redeemed == a.refillGuard() {
++		releaseCredentialQuota(a, a.Clone(), now, false)
++		a.refill = codexRefill{}
++		a.Generation++
++		a.UpdatedAt = now
++		changed = a.Clone()
++		return CodexRouting{}
++	}
++	if r.owner != 0 {
++		out.Status = "trial_running"
++		return out
++	}
++	if r.spent {
++		return out
++	}
++	// A structured 429 establishes 100% exhaustion of this specific window.
++	// Reset movement alone never qualifies. Require two post-block reads.
++	if r.generation != a.Generation || q.Read.Sub(r.last) >= 2*time.Minute || r.first.IsZero() {
++		r.first = q.Read
++		r.expires = time.Time{}
++	}
++	r.generation = a.Generation
++	r.last = q.Read
++	out.Status = "checking"
++	if q.Read.Sub(r.first) >= 45*time.Second {
++		r.expires = q.Read.Add(2 * time.Minute)
++		for _, v := range []*CodexWindow{q.Five, q.Week} {
++			if v != nil && v.End < r.expires.Unix() {
++				r.expires = time.Unix(v.End, 0)
++			}
++		}
++		out.Status = "trial_ready"
++	}
++	return out
++}
++
++// Projection for QFR only. Never insert it into the live roster, built-in
++// scheduler, affinity pool or other plugins' candidate sets.
++func (m *Manager) refillCandidateLocked(ctx context.Context, a *Auth, model string, now time.Time, headers http.Header) *Auth {
++	if !a.refillReady(now) || !m.refillEligibleLocked(a, now) {
++		return nil
++	}
++	copy := a.Clone()
++	releaseCredentialQuota(copy, a, now, false)
++	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, copy, m.selectionModelForAuth(copy, model), now, headers); blocked {
++		return nil
++	}
++	copy.refillOffer = true
++	return copy
++}
++
++type refillSelectionKey struct{}
++type refillContextKey struct{}
++type refillAttempt struct{ auth *Auth }
++
++func withRefillOffer(ctx context.Context, a *Auth) context.Context {
++	if a.refillOffer {
++		return context.WithValue(ctx, refillContextKey{}, refillAttempt{a})
++	}
++	return ctx
++}
++
++// Last check after preparation/interceptors and before the only actual send.
++func (m *Manager) claimRefill(ctx context.Context, a *Auth, route, model string, headers http.Header, seq uint64) bool {
++	offer, ok := ctx.Value(refillContextKey{}).(refillAttempt)
++	if !ok {
++		return true
++	}
++	m.mu.Lock()
++	persist := false
++	defer func() {
++		m.mu.Unlock()
++		if persist {
++			m.persistCooldownStates(context.Background())
++		}
++	}()
++	now := time.Now()
++	live := m.auths[offer.auth.ID]
++	if seq == 0 || live == nil || a.ID != live.ID || live.RegistrationEpoch != offer.auth.RegistrationEpoch || live.CredentialVersion != offer.auth.CredentialVersion || live.Generation != offer.auth.Generation ||
++		authAccessTokenForRequest(ctx, a, headers) != authAccessToken(live) || ctx.Err() != nil || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), live, route) {
++		return false
++	}
++	projected := m.refillCandidateLocked(ctx, live, route, now, headers)
++	if projected == nil {
++		return false
++	}
++	if blocked, _, _ := isAuthBlockedForModelForRequest(ctx, projected, model, now, headers); blocked {
++		return false
++	}
++	live.refill.spent = true
++	live.refill.owner = seq
++	persist = m.cooldownStore != nil
++	if scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope); scope != nil {
++		scope.refillDone = append(scope.refillDone, func() {
++			m.mu.Lock()
++			defer m.mu.Unlock()
++			if current := m.auths[a.ID]; current != nil && current.refill.owner == seq {
++				current.refill.owner = 0
++			}
++		})
++	}
++	return true
++}
++
++func (m *Manager) completedRefillLocked(ctx context.Context, a *Auth, result Result, now time.Time) bool {
++	r := a.refill
++	return r.owner != 0 && r.owner == result.ExecutionSeq && result.RegistrationEpoch == a.RegistrationEpoch && result.CredentialVersion == a.CredentialVersion && result.AccessToken == authAccessToken(a) && !result.OperatorVerify && ctx.Err() == nil && r.generation == a.Generation && m.refillEligibleLocked(a, now)
++}
+diff --git a/sdk/cliproxy/auth/conductor_refill_test.go b/sdk/cliproxy/auth/conductor_refill_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..d6ff90c4e76d0541b9f36af09a1a8f11bb234d5d
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_refill_test.go
+@@ -0,0 +1,200 @@
++package auth
++
++import (
++	"context"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func refillFixture(t *testing.T, minutes int) (*Manager, CodexQuotaRead) {
++	t.Helper()
++	m := NewManager(nil, nil, nil)
++	a, target := warmupTestAccount(t, m, "refill.json", "alice")
++	now := time.Now()
++	until := now.Add(time.Hour)
++	delay := time.Until(until)
++	m.MarkResult(t.Context(), Result{AuthID: a.ID, Provider: "codex", Model: target.Model, CredentialScope: true, ExecutionSeq: m.nextExecutionSeq(), Error: &Error{HTTPStatus: 429, Message: fmt.Sprintf(`{"error":{"type":"usage_limit_reached","limit_window_minutes":%d,"resets_at":%d}}`, minutes, until.Unix())}, RetryAfter: &delay})
++	m.auths[a.ID].UpdatedAt = now.Add(-2 * time.Minute)
++	return m, CodexQuotaRead{WarmupPriorityTarget: target, Started: now.Add(-61 * time.Second), Read: now.Add(-60 * time.Second), Five: &CodexWindow{Used: 12, End: now.Add(2 * time.Hour).Unix()}, Week: &CodexWindow{Used: 1, End: now.Add(6 * 24 * time.Hour).Unix()}, Usable: true}
++}
++func armRefill(t *testing.T, m *Manager, q CodexQuotaRead) *Auth {
++	t.Helper()
++	if r := m.ObserveCodexQuota(q); r.Status != "checking" {
++		t.Fatalf("first: %+v; state %+v", r, m.auths[q.AuthID].refill)
++	}
++	q.Started = q.Started.Add(time.Minute)
++	q.Read = q.Read.Add(time.Minute)
++	if r := m.ObserveCodexQuota(q); r.Status != "trial_ready" {
++		t.Fatalf("second: %+v", r)
++	}
++	a := m.refillCandidateLocked(t.Context(), m.auths[q.AuthID], q.Model, time.Now(), nil)
++	if a == nil {
++		t.Fatal("no offer")
++	}
++	return a
++}
++func TestCodexRefillEvidence(t *testing.T) {
++	for _, tc := range []struct {
++		name   string
++		change func(*Auth, *CodexQuotaRead)
++	}{
++		{"wrong member", func(a *Auth, q *CodexQuotaRead) { q.Member = "another" }},
++		{"token changed", func(a *Auth, q *CodexQuotaRead) { q.TokenDigest = "other" }},
++		{"only five hour", func(a *Auth, q *CodexQuotaRead) { q.Week = nil }},
++		{"date only", func(a *Auth, q *CodexQuotaRead) { q.Week.Used = 100 }},
++		{"five hour depleted", func(a *Auth, q *CodexQuotaRead) { q.Five.Used = 100 }},
++		{"stale", func(a *Auth, q *CodexQuotaRead) { q.Started = time.Now().Add(-time.Hour) }},
++		{"new deadline", func(a *Auth, q *CodexQuotaRead) { a.Quota.NextRecoverAt = a.Quota.NextRecoverAt.Add(time.Minute) }},
++		{"billing", func(a *Auth, q *CodexQuotaRead) { a.LastError.Message = `{"error":{"type":"insufficient_quota"}}` }},
++		{"forced", func(a *Auth, q *CodexQuotaRead) { a.credQuotaForceUntil = time.Now().Add(time.Hour) }},
++		{"sign in", func(a *Auth, q *CodexQuotaRead) { a.RequiresSignIn = true }},
++		{"disabled", func(a *Auth, q *CodexQuotaRead) { a.Disabled = true }},
++		{"credential retry", func(a *Auth, q *CodexQuotaRead) { a.credentialRetryAfter = time.Now().Add(time.Hour) }},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			m, q := refillFixture(t, 10080)
++			a := m.auths[q.AuthID]
++			tc.change(a, &q)
++			m.ObserveCodexQuota(q)
++			q.Started = q.Started.Add(time.Minute)
++			q.Read = q.Read.Add(time.Minute)
++			m.ObserveCodexQuota(q)
++			if a.refillReady(time.Now()) || !a.Quota.Exceeded {
++				t.Fatal("unsafe recovery")
++			}
++		})
++	}
++}
++func TestCodexRefillSingleOwner(t *testing.T) {
++	m, q := refillFixture(t, 10080)
++	live := m.auths[q.AuthID]
++	deadline := time.Now().Add(40 * time.Minute)
++	live.ModelStates["independent"] = &ModelState{Unavailable: true, Quota: live.Quota, credentialQuotaPropagated: true, credentialQuotaShadow: &ModelState{Status: StatusError, Unavailable: true, NextRetryAfter: deadline}}
++	offer := armRefill(t, m, q)
++	ctx := withRefillOffer(t.Context(), offer)
++	if !live.Quota.Exceeded || m.claimRefill(ctx, offer, q.Model, "independent", nil, m.nextExecutionSeq()) {
++		t.Fatal("independent hold bypassed")
++	}
++	var count atomic.Int32
++	var owner atomic.Uint64
++	var wg sync.WaitGroup
++	for range 16 {
++		wg.Go(func() {
++			seq := m.nextExecutionSeq()
++			if m.claimRefill(ctx, offer, q.Model, q.Model, nil, seq) {
++				count.Add(1)
++				owner.Store(seq)
++			}
++		})
++	}
++	wg.Wait()
++	if count.Load() != 1 {
++		t.Fatalf("owners %d", count.Load())
++	}
++	m.recordExecutionResult(ctx, Result{AuthID: q.AuthID, Provider: "codex", Model: q.Model, ExecutionSeq: owner.Load(), Success: true, CompletedResponse: true}, offer, false)
++	if live.Quota.Exceeded || !live.ModelStates["independent"].NextRetryAfter.Equal(deadline) {
++		t.Fatal("incorrect release")
++	}
++}
++func TestCodexRefillStream(t *testing.T) {
++	for _, tc := range []struct {
++		name, payload string
++		newer, want   bool
++	}{
++		{"complete", `data: {"type":"response.completed","response":{"status":"completed"}}`, false, true},
++		{"partial", `data: {"type":"response.output_text.delta","delta":"ok"}`, false, false},
++		{"newer failure", `data: {"type":"response.completed","response":{"status":"completed"}}`, true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			m, q := refillFixture(t, 300)
++			a := armRefill(t, m, q)
++			ctx := withRefillOffer(t.Context(), a)
++			seq := m.nextExecutionSeq()
++			if !m.claimRefill(ctx, a, q.Model, q.Model, nil, seq) {
++				t.Fatal("not claimed")
++			}
++			if tc.newer {
++				m.auths[q.AuthID].Generation++
++			}
++			ch := make(chan cliproxyexecutor.StreamChunk, 1)
++			ch <- cliproxyexecutor.StreamChunk{Payload: []byte(tc.payload + "\n\n")}
++			close(ch)
++			r := m.wrapStreamResult(ctx, a, "codex", q.Model, q.Model, nil, nil, ch, OAuthModelAliasResult{}, false, cliproxyexecutor.Options{}, seq)
++			for range r.Chunks {
++			}
++			if !m.auths[a.ID].Quota.Exceeded != tc.want || m.claimRefill(ctx, a, q.Model, q.Model, nil, m.nextExecutionSeq()) {
++				t.Fatal("bad stream outcome")
++			}
++		})
++	}
++}
++func TestCodexRefillCanceledAndRestart(t *testing.T) {
++	m, q := refillFixture(t, 300)
++	a := armRefill(t, m, q)
++	ctx, cancel := context.WithCancel(withRefillOffer(t.Context(), a))
++	seq := m.nextExecutionSeq()
++	if !m.claimRefill(ctx, a, q.Model, q.Model, nil, seq) {
++		t.Fatal("not claimed")
++	}
++	cancel()
++	m.recordExecutionResult(ctx, Result{AuthID: q.AuthID, Provider: "codex", Model: q.Model, Success: true, CompletedResponse: true, ExecutionSeq: seq}, a, false)
++	if !m.auths[a.ID].Quota.Exceeded {
++		t.Fatal("canceled cleared")
++	}
++	records := m.cooldownStateRecordsSnapshot()
++	m2 := NewManager(nil, nil, nil)
++	warmupTestAccount(t, m2, a.ID, "alice")
++	for _, r := range records {
++		if r.Model == "" {
++			m2.restoreCooldownRecordLocked(r, time.Now())
++		}
++	}
++	if !m2.auths[a.ID].refill.spent {
++		t.Fatal("spent trial lost")
++	}
++}
++func TestCodexRefillFileCheckpoint(t *testing.T) {
++	m, q := refillFixture(t, 10080)
++	store := NewFileCooldownStateStore(t.TempDir())
++	if err := store.Save(t.Context(), m.cooldownStateRecordsSnapshot()); err != nil {
++		t.Fatal(err)
++	}
++	for _, member := range []string{"alice", "bob"} {
++		m2 := NewManager(nil, nil, nil)
++		a, _ := warmupTestAccount(t, m2, q.AuthID, member)
++		m2.auths[a.ID].UpdatedAt = time.Now()
++		m2.cooldownStore = store
++		if err := m2.RestoreCooldownStates(t.Context()); err != nil {
++			t.Fatal(err)
++		}
++		live := m2.auths[a.ID]
++		if !live.Quota.Exceeded || m2.refillEligibleLocked(live, time.Now()) != (member == "alice") {
++			t.Fatalf("member %s: held %v reason %s err %v state %+v", member, live.Quota.Exceeded, live.Quota.Reason, live.LastError, live.refill)
++		}
++	}
++}
++
++func TestCodexRefillManualGuard(t *testing.T) {
++	for _, changed := range []bool{false, true} {
++		m, q := refillFixture(t, 300)
++		q.Capture = true
++		guard := m.ObserveCodexQuota(q).Guard
++		if guard == "" {
++			t.Fatal("missing guard")
++		}
++		q.Capture = false
++		q.Redeemed = guard
++		if changed {
++			m.auths[q.AuthID].Generation++
++		}
++		m.ObserveCodexQuota(q)
++		if m.auths[q.AuthID].Quota.Exceeded != changed {
++			t.Fatal("manual guard")
++		}
++	}
++}
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index 442aa0fda5da6a028b64dd46c490c08a97d59900..28991021e7d2e77b99f05bcf62b0381a7dfa7dea 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -341,6 +341,11 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
+ 			}
+ 			for modelKey, state := range candidateAuth.ModelStates {
+ 				if _, isSupported := supported[modelStateLookupKey(auth, modelKey)]; !isSupported {
++					// The embedded startup catalog may predate a checkpointed model.
++					// Retain only its timed hold; this does not register a route.
++					if state != nil && state.awaitingCatalog && state.NextRetryAfter.After(now) {
++						continue
++					}
+ 					// Drop state for models that disappeared from the current registry
+ 					// snapshot and are not reachable via any alias route.
+ 					delete(candidateAuth.ModelStates, modelKey)
+@@ -350,6 +355,7 @@ func (m *Manager) ReconcileRegistryModelStates(ctx context.Context, authID strin
+ 				if state == nil {
+ 					continue
+ 				}
++				state.awaitingCatalog = false
+ 				if modelStateIsClean(state) {
+ 					continue
+ 				}
+@@ -1516,6 +1522,22 @@ func (m *Manager) pickViaPluginScheduler(ctx context.Context, scheduler PluginSc
+ 		Options:    schedulerOptions(opts),
+ 		Candidates: schedulerAuthCandidates(candidates),
+ 	}
++	for i, a := range candidates {
++		if a.Provider != "codex" {
++			continue
++		}
++		attrs := req.Candidates[i].Attributes
++		if attrs == nil {
++			attrs = make(map[string]string)
++			req.Candidates[i].Attributes = attrs
++		}
++		delete(attrs, "qfr_trial")
++		if a.refillOffer {
++			attrs["qfr_trial"] = "1"
++		}
++		attrs["qfr_member"] = codexWarmupMember(a)
++		attrs["qfr_model"] = m.selectionModelKeyForAuth(a, model)
++	}
+ 	resp, handled, errPick := scheduler.PickAuth(ctx, req)
+ 	if ctx != nil {
+ 		if errCtx := ctx.Err(); errCtx != nil {
+@@ -3168,7 +3190,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 	)
+ 	if len(candidates) > 0 {
+ 		available, selectorAuths, errAvailable = m.availableAuthsForSelector(ctx, selector, candidates, "mixed", model, now, schedulerAcross, opts.Headers)
+-		if errAvailable != nil && !canInspectUnavailableAffinity {
++		if pluginScheduler != nil && schedulerAcross && !hasAffinity && !weighted && pinnedAuthID == "" && ctx != nil && ctx.Value(refillSelectionKey{}) == true && !isCountTokensOperationMetadata(opts.Metadata) {
++			for _, a := range candidates {
++				if projected := m.refillCandidateLocked(ctx, a, model, now, opts.Headers); projected != nil {
++					available = append(available, projected)
++				}
++			}
++		}
++		if errAvailable != nil && len(available) == 0 && !canInspectUnavailableAffinity {
+ 			m.mu.RUnlock()
+ 			m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errAvailable)
+ 			return nil, nil, "", errAvailable
+@@ -3201,6 +3230,9 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
+ 		return nil, nil, "", errPick
+ 	}
+ 	if !handled {
++		if errAvailable != nil && !canInspectUnavailableAffinity {
++			return nil, nil, "", errAvailable
++		}
+ 		if len(excluded) > 0 {
+ 			candidates = filterAuthsExcluding(candidates, excluded)
+ 			accountingCandidates = filterAuthsExcluding(accountingCandidates, excluded)
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index 4c8e9079d05d37b2ea20cb329f88e59e6dca7e43..fd38e289b8e77c69763b5526b4bb42ca008fd235 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -690,6 +690,11 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 	if ctx == nil {
+ 		ctx = context.Background()
+ 	}
++	_, trial := ctx.Value(refillContextKey{}).(refillAttempt)
++	if trial && len(execModels) > 0 {
++		allowRetry = false
++		execModels = execModels[:1]
++	}
+ 	executor = executorForAuth(executor, auth)
+ 	baseCtx := contextWithRequestedModelAlias(ctx, opts, routeModel)
+ 	var lastErr error
+@@ -781,12 +786,16 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 		}
+ 		var preRefreshStreamErr error
+ 		activeAuth.Store(auth)
++		if trial && errIntercept == nil && !m.claimRefill(execCtx, auth, routeModel, resultModel, execOpts.Headers, executionSeq) {
++			return nil, &Error{Code: "auth_unavailable", Message: "quota trial no longer available", Retryable: true}
++		}
+ 		attemptCtx := startAttempt(execCtx)
+ 		startStream := time.Now()
+ 		var streamResult *cliproxyexecutor.StreamResult
+ 		errStream := errIntercept
+ 		if errStream == nil {
+ 			streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++			streamResult = m.trackWarmupStream(attemptCtx, auth, streamResult)
+ 		}
+ 		syncActiveAuth()
+ 		errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+@@ -820,6 +829,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 					attemptCtx = startAttempt(execCtx)
+ 					startRetry := time.Now()
+ 					streamResult, errStream = executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++					streamResult = m.trackWarmupStream(attemptCtx, auth, streamResult)
+ 					syncActiveAuth()
+ 					errStream = markUpstreamExecutionAttemptFromContext(attemptCtx, errStream)
+ 					durationRetry := time.Since(startRetry)
+@@ -927,6 +937,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 					attemptCtx = startAttempt(execCtx)
+ 					startRetry := time.Now()
+ 					retryStream, retryErr := executor.ExecuteStream(attemptCtx, auth, execReq, execOpts)
++					retryStream = m.trackWarmupStream(attemptCtx, auth, retryStream)
+ 					syncActiveAuth()
+ 					retryErr = markUpstreamExecutionAttemptFromContext(attemptCtx, retryErr)
+ 					retryStream, retryErr = validateStreamResult(retryStream, retryErr)
+diff --git a/sdk/cliproxy/auth/conductor_warmup.go b/sdk/cliproxy/auth/conductor_warmup.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b2fa96fda7df32d0b4ba43df166b2bec64c371f
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_warmup.go
+@@ -0,0 +1,367 @@
++package auth
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++const warmupPriorityLimit = 3 * time.Second
++const warmupUnknownMember = "?"
++
++type warmupPriorityGate struct {
++	mu     sync.Mutex
++	normal map[string]int
++	lease  *warmupPriorityLease // Only one background probe per standalone host.
++}
++
++type WarmupPriorityTarget struct {
++	AuthID      string `json:"auth_id"`
++	AuthIndex   string `json:"auth_index"`
++	Member      string `json:"member"`
++	Model       string `json:"model"`
++	TokenDigest string `json:"token_digest"`
++}
++
++type warmupPriorityLease struct {
++	id             string
++	target         WarmupPriorityTarget
++	epoch, version uint64
++	end            time.Time
++	done           chan struct{}
++	committed      bool
++}
++
++func codexWarmupMember(a *Auth) string {
++	if a == nil || !strings.EqualFold(a.Provider, "codex") || a.AuthKind() != AuthKindOAuth {
++		return ""
++	}
++	if IsCodexUseSIWC(a) {
++		return warmupUnknownMember
++	}
++	_, rest, ok := strings.Cut(authAccessToken(a), ".")
++	body, _, split := strings.Cut(rest, ".")
++	if !ok || !split || len(body) > 32*1024 {
++		return warmupUnknownMember
++	}
++	var claims struct {
++		Auth struct {
++			Workspace string `json:"chatgpt_account_id"`
++			User      string `json:"chatgpt_user_id"`
++		} `json:"https://api.openai.com/auth"`
++	}
++	workspace, _ := a.Metadata["account_id"].(string)
++	raw, err := base64.RawURLEncoding.DecodeString(body)
++	valid := func(s string) bool {
++		return len(s) > 0 && len(s) <= 256 && strings.IndexFunc(s, func(r rune) bool { return r <= ' ' || r > '~' }) == -1
++	}
++	if err != nil || json.Unmarshal(raw, &claims) != nil || workspace != claims.Auth.Workspace || !valid(workspace) || !valid(claims.Auth.User) {
++		return warmupUnknownMember
++	}
++	digest := sha256.Sum256([]byte("codex-member\x00" + workspace + "\x00" + claims.Auth.User))
++	return hex.EncodeToString(digest[:])
++}
++
++// A quota failure can leave the raw auth marked unavailable until another
++// request updates it. Only tolerate those flags after a dated quota wait
++// ends. The selector still checks the live model below, including at commit.
++func warmupAccountAvailable(a *Auth, now time.Time) bool {
++	if isAuthDisabled(a) || a.RequiresSignIn || hasUnauthorizedAuthFailure(a) || hasRejectedActiveAccessToken(a) ||
++		effectiveAuthForceUntil(a).After(now) || effectiveCredQuotaForceUntil(a).After(now) ||
++		a.quotaForceCooldownUntil.After(now) || a.nonQuotaCooldownUntil.After(now) ||
++		a.credentialRetryAfter.After(now) || a.nonAuthCredentialRetryAfter.After(now) {
++		return false
++	}
++	if a.Status == StatusActive && !a.Unavailable {
++		return true
++	}
++	return (a.Status == StatusError || a.Status == StatusActive) && a.Quota.Exceeded &&
++		(a.Quota.Reason == "credential_quota" || a.Quota.Reason == "quota") &&
++		!a.Quota.NextRecoverAt.IsZero() && !a.Quota.NextRecoverAt.After(now) && !a.NextRetryAfter.After(now) &&
++		isQuotaCooldownLastError(a.LastError) && !isCreditBalanceTooLowResultError(a.LastError)
++}
++
++// Called with the auth-manager lock held so credential replacement and grant
++// validation see the same registered credential. No I/O or waits under locks.
++func (m *Manager) warmupPriorityTarget(t WarmupPriorityTarget, now time.Time) *Auth {
++	a := m.auths[t.AuthID]
++	if !warmupAccountAvailable(a, now) || a.Index != t.AuthIndex ||
++		a.Attributes["runtime_only"] == "true" || a.Attributes["base_url"] != "" || authMetadataString(a, "base_url") != "" ||
++		t.Member == "" || t.Member == warmupUnknownMember || codexWarmupMember(a) != t.Member || t.Model == "" {
++		return nil
++	}
++	if expiry, known := a.OuterExpirationTime(); known && !expiry.After(now) {
++		return nil
++	}
++	fingerprint := sha256.Sum256([]byte(authAccessToken(a)))
++	if hex.EncodeToString(fingerprint[:]) != t.TokenDigest || !m.authSupportsRouteModel(registry.GetGlobalRegistry(), a, t.Model) {
++		return nil
++	}
++	model := m.selectionModelForAuth(a, t.Model)
++	if blocked, _, _ := isAuthBlockedForModel(a, model, now); blocked {
++		return nil
++	}
++	// An expired credential projection must not hide an independent wait.
++	for key, state := range a.ModelStates {
++		if state != nil && modelStateLookupKey(a, key) == canonicalModelLookupKey(model) &&
++			(isModelStateActiveCooldown(state.credentialQuotaShadow, now) || effectiveModelForceUntil(state).After(now)) {
++			return nil
++		}
++	}
++	for id, other := range m.auths {
++		if id != a.ID && !other.Disabled && codexWarmupMember(other) == t.Member {
++			return nil
++		}
++	}
++	return a
++}
++
++// WarmupPriority runs the authenticated loopback admission protocol. A token
++// digest binds the plugin's exact outbound snapshot to CPA's live registration.
++func (m *Manager) WarmupPriority(action string, target WarmupPriorityTarget, id string) (code, grant string) {
++	if m == nil || m.HomeEnabled() {
++		return "unavailable", ""
++	}
++	m.mu.RLock()
++	defer m.mu.RUnlock()
++	g := &m.warmupGate
++	var targetAuth *Auth
++	if action == "acquire" {
++		targetAuth = m.warmupPriorityTarget(target, time.Now())
++		if targetAuth == nil {
++			return "unavailable", ""
++		}
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := time.Now()
++	g.expire(now)
++	switch action {
++	case "acquire":
++		if g.lease != nil || g.normal[target.Member] != 0 || g.normal[warmupUnknownMember] != 0 {
++			return "busy", ""
++		}
++		id = rand.Text()
++		g.lease = &warmupPriorityLease{id: id, target: target, epoch: targetAuth.RegistrationEpoch,
++			version: targetAuth.CredentialVersion, end: now.Add(warmupPriorityLimit), done: make(chan struct{})}
++		return "granted", id
++	case "commit":
++		l := g.lease
++		if l == nil || l.id != id || l.committed {
++			return "unavailable", ""
++		}
++		// Run the roster scan without delaying normal admission. The auth
++		// registry stays read-locked; another normal arrival can still
++		// supersede this grant in the meantime.
++		g.mu.Unlock()
++		a := m.warmupPriorityTarget(l.target, now)
++		g.mu.Lock()
++		if g.lease != l || l.committed {
++			return "unavailable", ""
++		}
++		if a == nil || a.RegistrationEpoch != l.epoch || a.CredentialVersion != l.version || !time.Now().Before(l.end) {
++			g.release()
++			return "unavailable", ""
++		}
++		l.committed = true
++		return "ready", ""
++	case "release":
++		if g.lease != nil && g.lease.id == id {
++			g.release()
++		}
++		return "released", ""
++	default:
++		return "unavailable", ""
++	}
++}
++
++func (g *warmupPriorityGate) expire(now time.Time) {
++	if g.lease != nil && !now.Before(g.lease.end) {
++		g.release()
++	}
++}
++
++func (g *warmupPriorityGate) release() {
++	close(g.lease.done)
++	g.lease = nil
++}
++
++// A single absolute wait window is shared by retries and nested host callbacks.
++// Time not spent waiting is deliberately not added back to the allowance.
++type warmupBudgetKey struct{}
++type warmupRequestBudget struct {
++	mu  sync.Mutex
++	end time.Time
++}
++
++func WithWarmupRequestBudget(ctx context.Context) context.Context {
++	if ctx == nil {
++		ctx = context.Background()
++	}
++	if ctx.Value(warmupBudgetKey{}) != nil {
++		return ctx
++	}
++	return WithFreshWarmupRequestBudget(ctx)
++}
++
++func WithFreshWarmupRequestBudget(ctx context.Context) context.Context {
++	return context.WithValue(ctx, warmupBudgetKey{}, &warmupRequestBudget{})
++}
++
++func InheritWarmupRequestBudget(ctx, from context.Context) context.Context {
++	if ctx.Value(warmupBudgetKey{}) == nil && from != nil {
++		if budget := from.Value(warmupBudgetKey{}); budget != nil {
++			return context.WithValue(ctx, warmupBudgetKey{}, budget)
++		}
++	}
++	return WithWarmupRequestBudget(ctx)
++}
++
++func warmupWaitEnd(ctx context.Context, now time.Time, leaseEnd time.Time) time.Time {
++	b, _ := ctx.Value(warmupBudgetKey{}).(*warmupRequestBudget)
++	if b == nil {
++		return now
++	}
++	b.mu.Lock()
++	if b.end.IsZero() {
++		b.end = now.Add(warmupPriorityLimit)
++	}
++	end := b.end
++	b.mu.Unlock()
++	if leaseEnd.Before(end) {
++		return leaseEnd
++	}
++	return end
++}
++
++func (g *warmupPriorityGate) increment(member string) {
++	if g.normal == nil {
++		g.normal = make(map[string]int)
++	}
++	g.normal[member]++
++}
++
++func (g *warmupPriorityGate) decrement(member string) {
++	if g.normal[member]--; g.normal[member] == 0 {
++		delete(g.normal, member)
++	}
++}
++
++func (g *warmupPriorityGate) enter(ctx context.Context, member string, allowWait bool) (waited bool, err error) {
++	g.mu.Lock()
++	now := time.Now()
++	g.expire(now)
++	g.increment(member)
++	l := g.lease
++	if l == nil || (member != l.target.Member && member != warmupUnknownMember) {
++		g.mu.Unlock()
++		return false, ctx.Err()
++	}
++	// A prepared grant isn't permission to hold anyone. If normal work
++	// arrives during durable bookkeeping, let it win and invalidate the offer.
++	if !l.committed {
++		g.release()
++		g.mu.Unlock()
++		return false, ctx.Err()
++	}
++	end := now
++	if allowWait && member != warmupUnknownMember {
++		end = warmupWaitEnd(ctx, now, l.end)
++	}
++	if !end.After(now) {
++		g.release() // A bypass must not leave an unused grant available to commit.
++		g.mu.Unlock()
++		return false, ctx.Err()
++	}
++	g.mu.Unlock()
++	timer := time.NewTimer(time.Until(end))
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return true, ctx.Err()
++	case <-l.done:
++	case <-timer.C:
++		g.mu.Lock()
++		if g.lease == l {
++			g.release()
++		}
++		g.mu.Unlock()
++	}
++	return true, ctx.Err()
++}
++
++// Reserve at the selection-to-execution boundary. Normal work is never moved
++// because of warmup. Only a genuinely changed account or eligibility can make
++// the caller re-enter the existing selection path.
++func (m *Manager) admitWarmupPriority(ctx context.Context, a *Auth, model string, opts cliproxyexecutor.Options, allowWait bool) (bool, error) {
++	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
++	if scope == nil {
++		return true, nil
++	}
++	member := codexWarmupMember(a)
++	if member == "" {
++		return true, nil
++	}
++	g := &m.warmupGate
++	if scope.warmupMembers == nil {
++		scope.warmupGate = g
++		scope.warmupMembers = make(map[string]bool)
++	}
++	if scope.warmupMembers[member] {
++		return true, ctx.Err()
++	}
++	scope.warmupMembers[member] = true
++	waited, err := g.enter(ctx, member, allowWait)
++	if err != nil || !waited {
++		return err == nil, err
++	}
++	live, ok := m.GetByID(a.ID)
++	if !ok || live.RegistrationEpoch != a.RegistrationEpoch || live.CredentialVersion != a.CredentialVersion ||
++		!m.authSupportsRouteModel(registry.GetGlobalRegistry(), live, model) {
++		return false, nil
++	}
++	if !authSelectionEligibilityForRequest(ctx, opts).allows(live, model) {
++		return false, nil
++	}
++	blocked, _, _ := isAuthBlockedForModelForRequest(ctx, live, m.selectionModelForAuth(live, model), time.Now(), opts.Headers)
++	return !blocked, nil
++}
++
++// Producer lifetime survives downstream cancellation and asynchronous drains.
++// The request reservation covers preparation; this second reservation covers
++// the old producer if the request retries another account or exits early.
++func (m *Manager) trackWarmupStream(ctx context.Context, a *Auth, res *cliproxyexecutor.StreamResult) *cliproxyexecutor.StreamResult {
++	member := codexWarmupMember(a)
++	if m.HomeEnabled() || member == "" || res == nil || res.Chunks == nil {
++		return res
++	}
++	g := &m.warmupGate
++	g.mu.Lock()
++	g.increment(member)
++	g.mu.Unlock()
++	out := make(chan cliproxyexecutor.StreamChunk)
++	go func() {
++		defer close(out)
++		defer func() { g.mu.Lock(); g.decrement(member); g.mu.Unlock() }()
++		forward := true
++		for chunk := range res.Chunks {
++			if forward {
++				select {
++				case <-ctx.Done():
++					forward = false
++				case out <- chunk:
++				}
++			}
++		}
++	}()
++	return &cliproxyexecutor.StreamResult{Headers: res.Headers, Chunks: out}
++}
+diff --git a/sdk/cliproxy/auth/conductor_warmup_test.go b/sdk/cliproxy/auth/conductor_warmup_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3814c40103cf5a97c5d5e5c26c945c20cdd48672
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_warmup_test.go
+@@ -0,0 +1,285 @@
++package auth
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func warmupTestAccount(t *testing.T, m *Manager, id, member string) (*Auth, WarmupPriorityTarget) {
++	t.Helper()
++	model := "gpt-warmup-priority-test"
++	payload := fmt.Sprintf(`{"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":%q}}`, member)
++	token := "header." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature"
++	a, err := m.Register(t.Context(), &Auth{ID: id, Provider: "codex", Status: StatusActive,
++		Metadata: map[string]any{"account_id": "ws", "access_token": token}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	registry.GetGlobalRegistry().RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{{ID: model}})
++	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(a.ID) })
++	digest := sha256.Sum256([]byte(token))
++	return a, WarmupPriorityTarget{AuthID: id, AuthIndex: a.Index, Member: codexWarmupMember(a), Model: model, TokenDigest: hex.EncodeToString(digest[:])}
++}
++
++func TestWarmupPriorityAdmission(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	a, targetA := warmupTestAccount(t, m, "priority-a", "alice")
++	b, targetB := warmupTestAccount(t, m, "priority-b", "bob")
++	if targetA.Member == targetB.Member || len(targetB.Member) != 64 {
++		t.Fatal("member identity was not separated")
++	}
++	aScope := m.beginInFlight("codex")
++	defer aScope.end()
++	ctxA := contextWithInFlightScope(WithWarmupRequestBudget(t.Context()), aScope)
++	if ok, err := m.admitWarmupPriority(ctxA, a, targetA.Model, cliproxyexecutor.Options{}, true); !ok || err != nil {
++		t.Fatalf("A not admitted: %v", err)
++	}
++	if code, _ := m.WarmupPriority("acquire", targetA, ""); code != "busy" {
++		t.Fatalf("active A: %s", code)
++	}
++	code, id := m.WarmupPriority("acquire", targetB, "")
++	if code != "granted" || id == "" {
++		t.Fatalf("idle B blocked by A: %s", code)
++	}
++	if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code != "ready" {
++		t.Fatalf("commit: %s", code)
++	}
++	if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code == "ready" {
++		t.Fatal("same grant committed twice")
++	}
++	bScope := m.beginInFlight("codex")
++	defer bScope.end()
++	ctxB := contextWithInFlightScope(WithWarmupRequestBudget(t.Context()), bScope)
++	result := make(chan error, 1)
++	go func() {
++		ok, err := m.admitWarmupPriority(ctxB, b, targetB.Model, cliproxyexecutor.Options{}, true)
++		if !ok && err == nil {
++			err = fmt.Errorf("not admitted")
++		}
++		result <- err
++	}()
++	select {
++	case err := <-result:
++		t.Fatalf("B did not wait: %v", err)
++	case <-time.After(25 * time.Millisecond):
++	}
++	m.WarmupPriority("release", WarmupPriorityTarget{}, id+"old")
++	select {
++	case <-result:
++		t.Fatal("stale release woke new request")
++	case <-time.After(25 * time.Millisecond):
++	}
++	m.WarmupPriority("release", WarmupPriorityTarget{}, id)
++	select {
++	case err := <-result:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("B was not released")
++	}
++	if code, _ := m.WarmupPriority("acquire", targetB, ""); code != "busy" {
++		t.Fatalf("admitted B is not counted: %s", code)
++	}
++	bScope.end()
++	for _, tc := range []struct {
++		name              string
++		commit, allowWait bool
++	}{
++		{"normal traffic wins before warmup commits", false, true},
++		{"pin bypasses committed warmup", true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			code, id := m.WarmupPriority("acquire", targetB, "")
++			if code != "granted" {
++				t.Fatal(code)
++			}
++			if tc.commit {
++				if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code != "ready" {
++					t.Fatal(code)
++				}
++			}
++			scope := m.beginInFlight("codex")
++			defer scope.end()
++			ctx, cancel := context.WithTimeout(contextWithInFlightScope(WithWarmupRequestBudget(t.Context()), scope), time.Second)
++			defer cancel()
++			if ok, err := m.admitWarmupPriority(ctx, b, targetB.Model, cliproxyexecutor.Options{}, tc.allowWait); !ok || err != nil {
++				t.Fatalf("request unexpectedly waited: %v", err)
++			}
++			m.warmupGate.mu.Lock()
++			lease := m.warmupGate.lease
++			m.warmupGate.mu.Unlock()
++			if lease != nil {
++				t.Fatal("request that bypassed the wait left the grant active")
++			}
++		})
++	}
++}
++
++func TestWarmupPriorityRestoredModelLateCatalog(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	a, target := warmupTestAccount(t, m, "late-model.json", "alice")
++	store := NewFileCooldownStateStore(t.TempDir())
++	until := time.Now().Add(time.Hour)
++	record := CooldownStateRecord{Provider: "codex", AuthID: a.ID, Model: target.Model, Status: "cooling", Reason: "model_not_supported", NextRetryAfter: until, UpdatedAt: time.Now()}
++	if err := store.Save(t.Context(), []CooldownStateRecord{record}); err != nil {
++		t.Fatal(err)
++	}
++	reg := registry.GetGlobalRegistry()
++	other := &registry.ModelInfo{ID: "another-model"}
++	reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{other})
++	m.cooldownStore = store
++	if err := m.RestoreCooldownStates(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	m.ReconcileRegistryModelStates(t.Context(), a.ID)
++	if reg.ClientSupportsModel(a.ID, target.Model) {
++		t.Fatal("restoration published a model")
++	}
++	reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{other, {ID: target.Model}})
++	m.ReconcileRegistryModelStates(t.Context(), a.ID)
++	live, _ := m.GetByID(a.ID)
++	if blocked, _, end := isAuthBlockedForModel(live, target.Model, time.Now()); !blocked || !end.Equal(until) {
++		t.Fatal("late registration dropped model hold")
++	}
++	if blocked, _, _ := isAuthBlockedForModel(live, other.ID, time.Now()); blocked {
++		t.Fatal("independent model blocked")
++	}
++	reg.RegisterClient(a.ID, a.Provider, []*registry.ModelInfo{other})
++	m.ReconcileRegistryModelStates(t.Context(), a.ID)
++	live, _ = m.GetByID(a.ID)
++	if live.ModelStates[target.Model] != nil {
++		t.Fatal("normal model removal stopped pruning")
++	}
++}
++
++func TestWarmupPriorityNaturalQuotaExpiry(t *testing.T) {
++	for _, minutes := range []int{300, 10080} {
++		m, q := refillFixture(t, minutes)
++		target := q.WarmupPriorityTarget
++		a := m.auths[target.AuthID]
++		end := a.Quota.NextRecoverAt
++		if m.warmupPriorityTarget(target, end.Add(-time.Nanosecond)) != nil {
++			t.Fatal("warmup bypassed a live quota wait")
++		}
++		if m.warmupPriorityTarget(target, end) == nil || m.warmupPriorityTarget(target, end.Add(time.Minute)) == nil {
++			t.Fatalf("stale flags blocked warmup after %d minute limit", minutes)
++		}
++		if a.Status != StatusError || !a.Unavailable || !a.Quota.Exceeded || !a.Quota.NextRecoverAt.Equal(end) {
++			t.Fatal("warmup changed live cooldown state")
++		}
++		until := end.Add(time.Hour)
++		for name, change := range map[string]func(*Auth){
++			"disabled":    func(a *Auth) { a.Disabled = true },
++			"sign in":     func(a *Auth) { a.RequiresSignIn = true },
++			"new failure": func(a *Auth) { a.LastError = &Error{HTTPStatus: 503} },
++			"no deadline": func(a *Auth) { a.Quota.NextRecoverAt = time.Time{} },
++			"new retry":   func(a *Auth) { a.NextRetryAfter = until },
++			"force":       func(a *Auth) { a.forceCooldownSeeded = true; a.forceCooldownUntil = until },
++			"model":       func(a *Auth) { a.ModelStates[target.Model].NextRetryAfter = until },
++			"shadow": func(a *Auth) {
++				a.ModelStates[target.Model].credentialQuotaShadow = &ModelState{Unavailable: true, NextRetryAfter: until}
++			},
++		} {
++			copy := a.Clone()
++			change(copy)
++			m.auths[target.AuthID] = copy
++			if m.warmupPriorityTarget(target, end) != nil {
++				t.Errorf("expired quota bypassed %s", name)
++			}
++		}
++		m.auths[target.AuthID] = a
++		past := time.Now().Add(-time.Minute)
++		a.Quota.NextRecoverAt, a.NextRetryAfter = past, past
++		s := a.ModelStates[target.Model]
++		s.Quota.NextRecoverAt, s.NextRetryAfter = past, past
++		code, grant := m.WarmupPriority("acquire", target, "")
++		if code != "granted" {
++			t.Fatal(code)
++		}
++		s.NextRetryAfter = until
++		if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, grant); code == "ready" {
++			t.Fatal("committed despite a new model restriction")
++		}
++	}
++}
++
++func TestWarmupPriorityExpiryAndSharedBudget(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	_, b := warmupTestAccount(t, m, "priority-expiry", "bob")
++	code, id := m.WarmupPriority("acquire", b, "")
++	if code != "granted" {
++		t.Fatal(code)
++	}
++	if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code != "ready" {
++		t.Fatal(code)
++	}
++	g := &m.warmupGate
++	g.mu.Lock()
++	g.lease.end = time.Now().Add(40 * time.Millisecond)
++	g.mu.Unlock()
++	ctx := WithWarmupRequestBudget(t.Context())
++	before := time.Now()
++	if waited, err := g.enter(ctx, b.Member, true); !waited || err != nil {
++		t.Fatalf("expiry wait: %v %v", waited, err)
++	}
++	if got := time.Since(before); got < 35*time.Millisecond || got > time.Second {
++		t.Fatalf("expiry wait took %v", got)
++	}
++	if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code == "ready" {
++		t.Fatal("expired grant allowed send")
++	}
++	g.mu.Lock()
++	g.decrement(b.Member)
++	g.mu.Unlock()
++	clock := time.Now()
++	budgetEnd := warmupWaitEnd(ctx, clock, clock.Add(time.Minute))
++	inherited := InheritWarmupRequestBudget(context.Background(), ctx)
++	if !warmupWaitEnd(inherited, clock.Add(2*time.Second), clock.Add(time.Minute)).Equal(budgetEnd) || budgetEnd.Sub(before) > warmupPriorityLimit+5*time.Millisecond {
++		t.Fatal("a retry or nested callback renewed one request's wait budget")
++	}
++	if !warmupWaitEnd(WithFreshWarmupRequestBudget(ctx), clock, clock.Add(time.Minute)).Equal(clock.Add(warmupPriorityLimit)) {
++		t.Fatal("new turn did not get its own budget")
++	}
++}
++
++func TestWarmupPriorityCredentialAndStreamCleanup(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	a, target := warmupTestAccount(t, m, "priority-rotate", "alice")
++	bad := target
++	bad.TokenDigest = "wrong"
++	if code, _ := m.WarmupPriority("acquire", bad, ""); code == "granted" {
++		t.Fatal("wrong snapshot acquired")
++	}
++	code, id := m.WarmupPriority("acquire", target, "")
++	if code != "granted" {
++		t.Fatal(code)
++	}
++	m.mu.Lock()
++	m.auths[a.ID].CredentialVersion++
++	m.mu.Unlock()
++	if code, _ := m.WarmupPriority("commit", WarmupPriorityTarget{}, id); code == "ready" {
++		t.Fatal("rotated credential committed")
++	}
++	// An upstream producer can still be draining after the downstream cancels.
++	ctx, cancel := context.WithCancel(t.Context())
++	upstream := make(chan cliproxyexecutor.StreamChunk)
++	result := m.trackWarmupStream(ctx, a, &cliproxyexecutor.StreamResult{Chunks: upstream})
++	cancel()
++	if code, _ := m.WarmupPriority("acquire", target, ""); code != "busy" {
++		t.Fatalf("upstream cleanup was not tracked: %s", code)
++	}
++	close(upstream)
++	<-result.Chunks
++	if code, _ := m.WarmupPriority("acquire", target, ""); code != "granted" {
++		t.Fatalf("member still busy after stream cleanup: %s", code)
++	}
++}
+diff --git a/sdk/cliproxy/auth/cooldown_state.go b/sdk/cliproxy/auth/cooldown_state.go
+index 901bc053c2e5bde9f073a73e10cdacd75131744f..a55d6d7f31250e23b9ab8e0ea94aa9f3ab209979 100644
+--- a/sdk/cliproxy/auth/cooldown_state.go
++++ b/sdk/cliproxy/auth/cooldown_state.go
+@@ -18,16 +18,18 @@ import (
+ 
+ // CooldownStateRecord is a persisted runtime cooldown snapshot for one auth/model pair.
+ type CooldownStateRecord struct {
+-	Provider       string     `json:"provider,omitempty"`
+-	AuthID         string     `json:"auth_id"`
+-	AuthFile       string     `json:"-"`
+-	Model          string     `json:"model,omitempty"`
+-	Status         string     `json:"status,omitempty"`
+-	NextRetryAfter time.Time  `json:"next_retry_after"`
+-	Reason         string     `json:"reason,omitempty"`
+-	Quota          QuotaState `json:"quota,omitempty"`
+-	LastError      *Error     `json:"last_error,omitempty"`
+-	UpdatedAt      time.Time  `json:"updated_at"`
++	CodexHoldMember string     `json:"codex_hold_member,omitempty"`
++	CodexTrialSpent bool       `json:"codex_trial_spent,omitempty"`
++	Provider        string     `json:"provider,omitempty"`
++	AuthID          string     `json:"auth_id"`
++	AuthFile        string     `json:"-"`
++	Model           string     `json:"model,omitempty"`
++	Status          string     `json:"status,omitempty"`
++	NextRetryAfter  time.Time  `json:"next_retry_after"`
++	Reason          string     `json:"reason,omitempty"`
++	Quota           QuotaState `json:"quota,omitempty"`
++	LastError       *Error     `json:"last_error,omitempty"`
++	UpdatedAt       time.Time  `json:"updated_at"`
+ 	// IndependentState preserves a model's own cooldown beneath an
+ 	// auth-level credential-quota layer so a restart cannot lose the
+ 	// distinction and quota restoration keeps reinstate-exactly semantics.
+diff --git a/sdk/cliproxy/auth/types.go b/sdk/cliproxy/auth/types.go
+index 238982f8979aac1fa1509dd57d54317b651c02a3..91d936421dbc5af647eea0de115afe1b7cad97b8 100644
+--- a/sdk/cliproxy/auth/types.go
++++ b/sdk/cliproxy/auth/types.go
+@@ -162,6 +162,8 @@ type Auth struct {
+ 	cooldownRecordedSeq         uint64    `json:"-"`
+ 	forceCooldownUntil          time.Time `json:"-"`
+ 	quotaForceCooldownUntil     time.Time `json:"-"`
++	refill                      codexRefill
++	refillOffer                 bool      // only set on an execution copy
+ 	credQuotaForceUntil         time.Time `json:"-"`
+ 	credentialRetryAfter        time.Time `json:"-"`
+ 	nonAuthCredentialRetryAfter time.Time `json:"-"`
+@@ -411,6 +413,9 @@ type ModelState struct {
+ 	Quota QuotaState `json:"quota"`
+ 	// UpdatedAt tracks the last update timestamp for this model state.
+ 	UpdatedAt time.Time `json:"updated_at"`
++	// Keep a restored Codex hold through an incomplete startup catalog only
++	// until the model is first published or the deadline passes.
++	awaitingCatalog bool
+ 	// cooldownRecordedSeq is the execution sequence watermark captured when
+ 	// the current model cooldown was recorded. Successes from executions
+ 	// stamped at or below it were dispatched before the cooldown existed and
+diff --git a/internal/runtime/executor/codex_websockets_stream.go b/internal/runtime/executor/codex_websockets_stream.go
+index 4d77b8f1f9d7d5e347cf7139aac95b549c356e6c..148231af8ac724f17487580b766d4ea2561b77a9 100644
+--- a/internal/runtime/executor/codex_websockets_stream.go
++++ b/internal/runtime/executor/codex_websockets_stream.go
+@@ -791,8 +791,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
+ 				}
+ 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
+ 				reporter.PublishFailure(ctx, wsErr)
+-				_ = send(cliproxyexecutor.StreamChunk{Err: wsErr})
+-				if emittedPayload {
++				delivered := send(cliproxyexecutor.StreamChunk{Err: wsErr})
++				// A delivered quota rejection belongs to the turn forwarder. An
++				// independent disconnect can race its terminal frame and cancel
++				// the conductor before it records the hold. Never replay output.
++				if emittedPayload && !(delivered && codexWebsocketErrorStatus(payload) == http.StatusTooManyRequests) {
+ 					sess.notifyUpstreamDisconnect(wsErr)
+ 				}
+ 				return

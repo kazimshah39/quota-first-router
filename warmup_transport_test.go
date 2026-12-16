@@ -37,6 +37,7 @@ func TestWarmupConfigRejectsUnsafeAddresses(t *testing.T) {
 
 func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 	var requests, mode atomic.Int32
+	var cooling atomic.Bool
 	disconnected := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer synthetic-test-key" {
@@ -46,14 +47,18 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case warmupAuthFiles:
+			if cooling.Load() {
+				io.WriteString(w, `{"files":[{"name":"test account.json","auth_index":"abc","provider":"codex","account_type":"oauth","disabled":false,"unavailable":true,"runtime_only":false,"status":"error","cooldowns":[{"scope":"credential","reason":"credential_quota","retry_at":"2099-01-01T09:06:33Z"},{"scope":"model","model_key":"other","reason":"quota","retry_at":"2099-01-02T00:00:00Z"}]}]}`)
+				return
+			}
 			io.WriteString(w, `{"files":[{"name":"test account.json","auth_index":"abc","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			if r.URL.Query().Get("name") != "test account.json" {
 				t.Error("wrong model target")
 			}
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupInFlight:
-			io.WriteString(w, `{"in_flight":1}`)
+		case warmupPriorityPath:
+			testWarmupHandoff(t, w, r, true)
 		default:
 			t.Error("unexpected path", r.URL.Path)
 			w.WriteHeader(404)
@@ -73,17 +78,27 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 	a := warmupPinnedAccount{"test account.json", "abc"}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if why, err := c.eligible(ctx, a, "gpt-test"); err != nil || why != "" {
+	now := time.Date(2099, 1, 1, 6, 0, 0, 0, time.UTC)
+	if why, _, err := c.eligible(ctx, a, "gpt-test", now); err != nil || why != "" {
 		t.Fatalf("eligible: %s %v", why, err)
 	}
-	if why, _ := c.eligible(ctx, a, "gpt-wrong"); why != "model_unavailable" {
+	if why, _, _ := c.eligible(ctx, a, "gpt-wrong", now); why != "model_unavailable" {
 		t.Fatalf("wrong model result: %s", why)
 	}
-	if why, _ := c.eligible(ctx, warmupPinnedAccount{a.name, "bad"}, "gpt-test"); why != "credential_unavailable" {
+	if why, _, _ := c.eligible(ctx, warmupPinnedAccount{a.name, "bad"}, "gpt-test", now); why != "credential_unavailable" {
 		t.Fatalf("wrong index result: %s", why)
 	}
-	if busy, err := c.busy(ctx); !busy || err != nil {
-		t.Fatalf("in-flight requests not detected: %v %v", busy, err)
+	cooling.Store(true)
+	// A model-only block for another model must not lengthen the warmup wait.
+	if why, until, _ := c.eligible(ctx, a, "gpt-test", now); why != "account_cooldown" || !until.Equal(time.Date(2099, 1, 1, 9, 6, 33, 0, time.UTC)) {
+		t.Fatalf("cooldown result: %s %v", why, until)
+	}
+	if why, _, _ := c.eligible(ctx, a, "gpt-test", now.Add(4*time.Hour)); why != "credential_unavailable" {
+		t.Fatalf("expired cooldown result: %s", why)
+	}
+	cooling.Store(false)
+	if code, grant := c.acquire(ctx, warmupCandidate{id: a.name, index: a.index, key: warmupMemberKey("sample", "member")}, credential{AccessToken: "test-oauth"}, "gpt-test"); code != "busy" || grant != "" {
+		t.Fatalf("in-flight account not detected: %s %s", code, grant)
 	}
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)

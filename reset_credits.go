@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"time"
 )
 
@@ -74,6 +75,39 @@ func compareResetCredit(a, b resetCredit) bool {
 		return a.GrantedAt.Before(b.GrantedAt)
 	}
 	return a.ID < b.ID
+}
+
+type resetCreditView struct {
+	Status    string     `json:"status"`
+	ExpiresAt *time.Time `json:"expires_at,omitempty"`
+	UseNext   bool       `json:"use_next,omitempty"`
+}
+
+func (b resetCreditBank) creditViews(next string, now time.Time) []resetCreditView {
+	rows := make([]resetCreditView, 0, len(b.Credits))
+	for _, c := range b.Credits {
+		status := "unknown"
+		switch c.Status {
+		case "available", "expired", "redeeming", "redeemed":
+			status = c.Status
+		}
+		if status == "available" && c.ExpiresAt != nil && !c.ExpiresAt.After(now) {
+			status = "expired"
+		}
+		rows = append(rows, resetCreditView{Status: status, ExpiresAt: c.ExpiresAt, UseNext: next != "" && c.ID == next})
+	}
+	// Show the ticketed credit first, then available credits by expiry.
+	sort.SliceStable(rows, func(i, j int) bool {
+		a, b := rows[i], rows[j]
+		if a.UseNext != b.UseNext {
+			return a.UseNext
+		}
+		if (a.Status == "available") != (b.Status == "available") {
+			return a.Status == "available"
+		}
+		return a.ExpiresAt != nil && (b.ExpiresAt == nil || a.ExpiresAt.Before(*b.ExpiresAt))
+	})
+	return rows
 }
 
 type resetProvider struct {

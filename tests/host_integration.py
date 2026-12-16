@@ -24,6 +24,8 @@ import urllib.request
 PLUGIN = 'quota-first-router'
 BASE = '/v0/management/plugins/' + PLUGIN
 MODEL = 'gpt-6-luna'
+PRIORITY_OTHER_MODEL = 'gpt-5.6-luna'
+PRIORITY_LEASE_SECONDS = 3  # Production CPA lease; the fixture does not configure it.
 IMAGE = 'golang:1.26-bookworm@sha256:a688600ca24f8a4d3ca77f95b0dd40704a9fc787c826660eb7ba0b641b8b175d'
 
 
@@ -108,17 +110,132 @@ def run_warmup_probe(mode, lifecycle, root, api, status, wait, messages, started
         raise AssertionError(f'CPA background model RPC did not return during {lifecycle} while upstream was stalled before headers')
 
 
+def run_manual_priority(api, status, wait, configure, resets, failures, messages, upstream_requests, errors):
+    weekly, tier, replacement, lower = 'a-later', 'b-sooner', 'c-third', 'd-backup'
+    path = BASE + '/manual-priority'
+    files = json.loads(api('/v0/management/auth-files'))['files']
+    indices = {f['name']: f['auth_index'] for f in files}
+    assert set(indices) == {a + '.json' for a in resets} and len(set(indices.values())) == 4, indices
+    expected = []
+
+    def check_mode(mode, policy):
+        for view in (status(), json.loads(api(BASE + '/monitor'))):
+            assert (view['routing_mode'], view['selection_policy']) == (mode, policy), view
+
+    def monitor():
+        view = json.loads(api(BASE + '/monitor'))
+        state = view['manual_priority']
+        assert isinstance(state['revision'], str) and state['revision'], state
+        return state, {r['id']: r for r in view['accounts']}
+
+    def selected(account):
+        state, _ = monitor()
+        if account is None:
+            assert 'auth_index' not in state, state
+        else:
+            assert state['auth_index'] == indices[account + '.json'] and not state.get('paused'), state
+            assert datetime.datetime.fromisoformat(state['until']).timestamp() == resets[account], state
+        return state['revision']
+
+    def change(account, *, after_poll=False):
+        state, rows = monitor()
+        body = {'action': 'clear', 'revision': state['revision']}
+        if account is not None:
+            row = rows[account + '.json']
+            assert row['priority_key'] and row['auth_index'] == indices[row['id']], row
+            body.update(action='set', auth_index=row['auth_index'], priority_key=row['priority_key'])
+            if after_poll:
+                # Submit the original card, not a fresh action from the later poll.
+                wait(lambda: monitor()[1][row['id']]['quota']['read_at'] != row['quota']['read_at'],
+                     'same-window quota refresh before pin', timeout=75)
+        result = json.loads(api(path, body))
+        assert result.get('ok') is True, result
+        assert selected(account) != state['revision'], state
+
+    def route(account, reason, model=MODEL, retry_from=None):
+        prompt = 'QFR_MANUAL_' + str(len(expected))
+        if retry_from:
+            expected.append((retry_from, prompt))
+        expected.append((account, prompt))
+        raw = api('/v1/responses', {'model': model, 'input': prompt}, management=False)
+        assert json.loads(raw)['output'][0]['content'][0]['text'] == account, messages
+        assert messages == [a for a, _ in expected], messages
+        decision = status()['last_decision']
+        assert (decision['auth_id'], decision['reason']) == (account + '.json', reason), decision
+
+    wait(lambda: PRIORITY_OTHER_MODEL in {m['id'] for m in json.loads(api('/v1/models', management=False))['data']},
+         'manual priority fallback model registered')
+    # A is near its weekly reset, B wins the top tier, D resets first overall.
+    check_mode('tier_priority', 'tier_then_five_hour_reset')
+    selected(None)
+    _, rows = monitor()
+    assert rows[lower + '.json']['priority'] < rows[tier + '.json']['priority'], rows
+    assert all(rows[name].get('priority_key') for name in indices), rows
+    route(tier, 'earliest_five_hour_reset')
+    configure(routing_mode='earliest_reset', weekly_reset_priority=False)
+    check_mode('earliest_reset', 'earliest_reset')
+    route(lower, 'earliest_reset')
+    configure(weekly_reset_priority=True)
+    check_mode('earliest_reset', 'near_weekly_reset_then_earliest_reset')
+    route(weekly, 'near_weekly_reset')
+
+    try:
+        api(path, {'action': 'clear', 'revision': selected(None)}, management=False)
+        raise AssertionError('ordinary client accepted as management')
+    except urllib.error.HTTPError as exc:
+        assert exc.code in (401, 403), exc.code
+    change(lower, after_poll=True)
+    route(lower, 'manual_priority')
+    configure(routing_mode='tier_priority', weekly_reset_priority=False)
+    check_mode('tier_priority', 'tier_then_five_hour_reset')
+    selected(lower)
+    # CPA excludes D for this model only. Falling back must not clear the choice.
+    route(tier, 'earliest_five_hour_reset', PRIORITY_OTHER_MODEL)
+    route(lower, 'manual_priority')
+    old_revision = selected(lower)
+    change(replacement)
+    try:
+        api(path, {'action': 'clear', 'revision': old_revision})
+        raise AssertionError('stale clear replaced the current choice')
+    except urllib.error.HTTPError as exc:
+        assert json.loads(exc.read())['code'] == 'stale_priority', exc.code
+    route(replacement, 'manual_priority')
+    change(None)
+    route(tier, 'earliest_five_hour_reset')
+    configure(weekly_reset_priority=True)
+    check_mode('tier_priority', 'near_weekly_reset_then_tier_then_five_hour_reset')
+    selected(None)
+    route(weekly, 'near_weekly_reset')
+
+    # The fourth configure restores 1m polling. Pin from the refreshed monitor.
+    change(lower)
+    failures.add(lower)
+    route(weekly, 'near_weekly_reset', retry_from=lower)
+    # The usage event must end the preference before the next quota poll.
+    wait(lambda: 'auth_index' not in monitor()[0], 'manual priority ended after 429', timeout=8)
+    assert messages == [a for a, _ in expected] and not errors, (messages, errors)
+    assert all(prompt in json.dumps(req['input']) for (_, prompt), req in zip(expected, upstream_requests, strict=True)), upstream_requests
+    print('PASS manual priority: tier and earliest reset with weekly off/on, choice survives mode switch, '
+          'same-window poll, model fallback, replace, stale clear, clear, 429 retry and automatic end, no extra inference', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cpa', required=True)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade', 'timer-correction'], help='Test warmup transport feasibility only')
+    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade', 'timer-correction', 'traffic', 'priority'], help='Test warmup against the synthetic provider (priority requires the patched CPA and router)')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
     parser.add_argument('--reset-credits', action='store_true', help='Test manual reset credits using only the synthetic provider')
+    parser.add_argument('--early-recovery', action='store_true', help='Test weekly cooldown recovery using normal requests and the synthetic provider')
+    parser.add_argument('--manual-priority', action='store_true', help='Test manual routing priority with the isolated synthetic provider')
     args = parser.parse_args()
+    if args.manual_priority and (args.warmup_probe or args.reset_credits or args.early_recovery):
+        parser.error('--manual-priority runs separately with warmup off')
+    if args.early_recovery and (args.warmup_probe or args.reset_credits):
+        parser.error('--early-recovery runs separately with warmup off and no manual reset')
     if os.environ.get('QFR_ISOLATED') != '1':
         root = Path(__file__).resolve().parents[1]
-        ui_fixture = os.environ.get('QFR_UI_FIXTURE') == '1' and not args.warmup_probe
+        ui_fixture = os.environ.get('QFR_UI_FIXTURE') == '1' and not (args.warmup_probe or args.early_recovery or args.manual_priority)
         network = ['--network', 'bridge', '-p', '127.0.0.1:18319:18318', '-p', '127.0.0.1:18444:443'] if ui_fixture else ['--network', 'none']
         subprocess.run(['docker', 'run', '--rm', *network,
                         '-e', 'QFR_UI_FIXTURE=' + ('1' if ui_fixture else '0'),
@@ -126,10 +243,13 @@ def main():
                         '-e', 'QFR_ISOLATED=1', '-e', 'SOAK_SECONDS=' + os.environ.get('SOAK_SECONDS', '0'),
                         '-v', f'{root}:/project:ro',
                         '-v', f'{Path(args.cpa).resolve()}:/cpa:ro',
+                        '-v', f'{Path(args.library).resolve()}:/qfr-library.so:ro',
                         '-w', '/project', IMAGE, 'python3', 'tests/host_integration.py',
-                        '--cpa', '/cpa', '--library', '/project/' + str(Path(args.library)),
+                        '--cpa', '/cpa', '--library', '/qfr-library.so',
                         *(['--warmup-probe', args.warmup_probe, '--probe-lifecycle', args.probe_lifecycle]
-                          if args.warmup_probe else []), *(['--reset-credits'] if args.reset_credits else [])], check=True)
+                          if args.warmup_probe else []), *(['--reset-credits'] if args.reset_credits else []),
+                        *(['--early-recovery'] if args.early_recovery else []),
+                        *(['--manual-priority'] if args.manual_priority else [])], check=True)
         return
     accounts = {'a-later': [20, 120], 'b-sooner': [20, 20], 'c-third': [20, 60], 'd-backup': [10, 10]}
     exhausted = set()
@@ -148,20 +268,41 @@ def main():
     probe_disconnected = threading.Event()
     upgrade = args.warmup_probe == 'upgrade'
     correction = args.warmup_probe == 'timer-correction'
-    warmup_e2e = upgrade or correction or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
+    traffic = args.warmup_probe == 'traffic'
+    priority = args.warmup_probe == 'priority'
+    normal_started, normal_release = threading.Event(), threading.Event()
+    priority_a_release = threading.Event()
+    priority_b_upstream = threading.Event()
+    priority_probe_arrived = priority_b_arrived = priority_probe_closed = None
+    priority_probe_replied = threading.Event()
+    priority_probe_disconnected = threading.Event()
+    warmup_e2e = upgrade or correction or traffic or priority or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
     safe_failure = args.warmup_probe == 'safe-failure'
-    already_idle = upgrade or correction or args.warmup_probe in ('idle-feature', 'safe-failure')
+    already_idle = upgrade or correction or traffic or priority or args.warmup_probe in ('idle-feature', 'safe-failure')
     member_pair = upgrade or args.warmup_probe == 'feature'
     targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
     workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
     tokens = {a: 'synthetic-' + a for a in accounts}
-    if warmup_e2e or args.reset_credits:
+    recovery_models = {'b-sooner': MODEL, 'a-later': PRIORITY_OTHER_MODEL}
+    recovery_until = int(time.time()) + 3 * 86400
+    if args.early_recovery:
+        # Independent trials share quota polls. Each account wins normal reset
+        # order for its own model; C is the common, healthy fallback.
+        accounts['a-later'][1] = 30
+    if args.early_recovery or args.manual_priority:
+        workspaces = {a: 'workspace-' + a for a in accounts}
+    if args.manual_priority:
+        # Re-reading the same window after a plugin reload must not extend it.
+        manual_start = int(time.time())
+        manual_resets = {a: manual_start + minutes * 60 for a, (_, minutes) in accounts.items()}
+    member_fixture = warmup_e2e or args.reset_credits or args.early_recovery or args.manual_priority
+    if member_fixture:
         tokens = {a: 'e30.' + base64.urlsafe_b64encode(json.dumps({'https://api.openai.com/auth': {
             'chatgpt_account_id': workspace, 'chatgpt_user_id': a}}).encode()).decode().rstrip('=') + '.fixture'
             for a, workspace in workspaces.items()}
     token_accounts = {token: account for account, token in tokens.items()}
-    corrected_member = hashlib.sha256(b'codex-member\0b-sooner\0b-sooner').hexdigest()
-    corrected_workspace = hashlib.sha256(b'codex\0b-sooner').hexdigest()
+    member_keys = {a: hashlib.sha256(f'codex-member\0{workspace}\0{a}'.encode()).hexdigest()
+                   for a, workspace in workspaces.items()}
     fixture_reset = None
     activated = {}
     reset_calls = []
@@ -195,8 +336,11 @@ def main():
                 account = self.account()
                 assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
                 count = reset_bank.get(account, 0)
-                return self.send(200, {'available_count': count, 'credits': [{'id': 'fixture-credit',
-                    'status': 'available', 'reset_type': 'codex_rate_limits', 'expires_at': '2099-01-01T00:00:00Z'}] if count else []})
+                credits = [{'id': 'fixture-used', 'status': 'redeemed', 'expires_at': '2020-01-01T00:00:00Z'}] if account == 'b-sooner' else []
+                if count:
+                    credits.append({'id': 'fixture-credit', 'status': 'available', 'reset_type': 'codex_rate_limits',
+                                    'expires_at': '2099-01-01T00:00:00Z'})
+                return self.send(200, {'available_count': count, 'credits': credits})
             if self.path != '/backend-api/wham/usage':
                 errors.append('unexpected quota path ' + self.path)
                 return self.send(404, {})
@@ -205,32 +349,61 @@ def main():
             if quota_error:
                 return self.send(503, {'error': 'fixture'})
             plan = 'free' if account in free_plans else 'plus'
+            if args.manual_priority:
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                blocked = account in exhausted
+                return self.send(200, {'plan_type': plan,
+                    'rate_limit': {'allowed': not blocked, 'limit_reached': blocked,
+                    'primary_window': {'used_percent': 100 if blocked else 20, 'limit_window_seconds': 18000,
+                                       'reset_at': manual_resets[account]},
+                    'secondary_window': {'used_percent': 10, 'limit_window_seconds': 604800,
+                                         'reset_at': manual_start + (8 if account == 'a-later' else 48) * 3600}}})
+            if args.early_recovery:
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                now = int(time.time())
+                blocked = account in weekly
+                recovered = account in activated
+                # A near boundary schedules the first checks on the 30s roster
+                # tick without violating the 1m minimum poll_interval setting.
+                five_hour_reset = now + (20 if account in recovery_models and not recovered else accounts[account][1] * 60)
+                return self.send(200, {'plan_type': plan,
+                    'rate_limit_reset_credits': {'available_count': reset_bank.get(account, 0)},
+                    'rate_limit': {'allowed': not blocked, 'limit_reached': blocked,
+                    'primary_window': {'used_percent': 20, 'limit_window_seconds': 18000,
+                                       'reset_at': five_hour_reset},
+                    'secondary_window': {'used_percent': 100 if blocked else 0 if recovered else 80,
+                                         'limit_window_seconds': 604800,
+                                         'reset_at': now + 604800 if recovered else recovery_until}}})
             if warmup_e2e:
                 now = int(time.time())
                 if fixture_reset is None:
-                    # Keep the first post-reset poll beyond the plugin's 30-second grace.
+                    # The first 30s roster tick can land within the reset grace.
                     fixture_reset = now - 1 if already_idle else now + 5
                 reset = activated.get(account, fixture_reset if now < fixture_reset else now + 18000)
                 used = 60 if now < fixture_reset else 1 if account in activated else 0
+                traffic_account = (traffic or priority) and account == 'a-later'
+                if traffic_account:
+                    used, reset = 20, fixture_reset + 1800
                 return self.send(200, {'plan_type': 'team' if account in targets else plan,
                     'credits': {'has_credits': False, 'unlimited': False},
                     'rate_limit': {'allowed': True, 'limit_reached': False,
                     'primary_window': {'used_percent': used, 'limit_window_seconds': 18000, 'reset_at': reset},
-                    'secondary_window': {'used_percent': 5 if account in targets or account in free_plans else 100,
+                    'secondary_window': {'used_percent': 5 if account in targets or account in free_plans or traffic_account else 100,
                                          'limit_window_seconds': 604800, 'reset_after_seconds': 86400}}})
             return self.send(200, {'plan_type': plan,
                 **({'rate_limit_reset_credits': {'available_count': reset_bank.get(account, 0)}} if args.reset_credits else {}),
                 'rate_limit': {
-                'allowed': True,
+                'allowed': True if not args.reset_credits else account not in exhausted,
+                **({'limit_reached': account in exhausted} if args.reset_credits else {}),
                 'primary_window': {'used_percent': 100 if account in exhausted else 0 if account in activated else 20,
                                    'limit_window_seconds': 18000,
                                    'reset_at': int(time.time()) + accounts[account][1] * 60},
                 'secondary_window': {'used_percent': 100 if account in weekly else 10,
                                      'limit_window_seconds': 604800,
-                                     'reset_after_seconds': 28800 if account == 'd-backup' else 172800}}})
+                                     **({'reset_at': int(time.time()) + 172800} if args.reset_credits else {'reset_after_seconds': 28800 if account == 'd-backup' else 172800})}}})
 
         def do_POST(self):
-            nonlocal quota_error
+            nonlocal quota_error, priority_probe_arrived, priority_b_arrived, priority_probe_closed
             if self.path == '/fixture' and os.environ.get('QFR_UI_FIXTURE') == '1':
                 command = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 quota_error = command.get('quota_error', False)
@@ -255,15 +428,57 @@ def main():
             messages.append(account)
             upstream_requests.append(request)
             text = json.dumps(request.get('input'))
+            if args.manual_priority:
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                if account in failures:
+                    exhausted.add(account)
+                    return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'five-hour fixture limit',
+                                      'limit_window_minutes': 300, 'resets_at': manual_resets[account]}})
+            if args.early_recovery:
+                assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
+                if 'QFR_HOLD_TRIAL' in text and account == 'b-sooner':
+                    normal_started.set()
+                    assert normal_release.wait(15), 'held recovery trial timed out'
+                if account in failures:
+                    return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'weekly fixture limit',
+                                      'limit_window_minutes': 10080, 'resets_at': recovery_until}})
+            if traffic and 'QFR_HOLD_NORMAL' in text:
+                assert account == 'a-later', account
+                normal_started.set()
+                assert normal_release.wait(95), 'held synthetic request timed out'
+            if priority and 'QFR_WAIT_FOR_WARMUP' in text:
+                assert account == 'b-sooner' and request['model'] == MODEL, (account, request)
+                priority_b_arrived = time.monotonic()
+                priority_b_upstream.set()
             if warmup_e2e and '"ping"' in text:
                 assert 'max_output_tokens' not in request and request['store'] is False
                 assert request['instructions'] == 'Reply only with OK.'
                 assert self.headers.get('ChatGPT-Account-ID') == workspaces[account]
-                if safe_failure:
+                if priority:
+                    assert account == 'b-sooner' and request['model'] == MODEL, (account, request)
+                    assert not probe_started.is_set(), 'unexpected duplicate warmup'
+                    priority_probe_arrived = time.monotonic()
+                    probe_started.set()
+                    self.connection.settimeout(5)
+                    try:
+                        disconnected = not self.connection.recv(1)
+                    except (ConnectionResetError, ssl.SSLEOFError):
+                        disconnected = True
+                    except TimeoutError:
+                        disconnected = False
+                    finally:
+                        self.connection.settimeout(None)
+                    if disconnected:
+                        priority_probe_closed = time.monotonic()
+                        priority_probe_disconnected.set()
+                        return
+                    assert probe_release.wait(10), 'priority warmup fixture was never released'
+                if safe_failure or traffic:
                     probe_started.set()
                     probe_release.wait(8)
-                    return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
-            if warmup_e2e:
+                    if safe_failure:
+                        return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
+            if warmup_e2e and (not priority or '"ping"' in text):
                 activated[account] = int(time.time()) + 18000
             if 'QFR_CANCEL' in json.dumps(request.get('input')):
                 cancellation_started.set()
@@ -283,8 +498,8 @@ def main():
                 probe_started.set()
                 probe_release.wait(12)  # Fixture escape hatch if CPA cannot cancel or disable.
             if account in failures:
-                return self.send(failure_status, {'error': {'type': 'usage_limit_reached' if failure_status == 429 else 'server_error', 'message': 'fixture failure', 'resets_at': int(time.time()) + 60}})
-            response = {'id': 'resp_fixture', 'object': 'response', 'status': 'completed', 'model': MODEL,
+                return self.send(failure_status, {'error': {'type': 'usage_limit_reached' if failure_status == 429 else 'server_error',  'message': 'fixture failure', 'limit_window_minutes': 300, 'resets_at': int(time.time()) + (3600 if args.reset_credits else 60)}})
+            response = {'id': 'resp_fixture', 'object': 'response', 'status': 'completed', 'model': request['model'] if priority or args.early_recovery or args.manual_priority else MODEL,
                         'output': [{'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'status': 'completed',
                                     'content': [{'type': 'output_text', 'text': account, 'annotations': []}]}],
                         'usage': {'input_tokens': 1, 'output_tokens': 1, 'total_tokens': 2}}
@@ -292,8 +507,26 @@ def main():
                 {'type': 'response.created', 'response': dict(response, status='in_progress', output=[])},
                 {'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': account},
                 {'type': 'response.completed', 'response': response}]
-            body = ''.join('data: ' + json.dumps(event) + '\n\n' for event in events).encode()
-            return self.send(200, body, 'text/event-stream')
+            chunks = [('data: ' + json.dumps(event) + '\n\n').encode() for event in events]
+            if priority and 'QFR_PRIORITY_STREAM_' in text:
+                is_b = 'QFR_PRIORITY_STREAM_B' in text
+                expected = ('b-sooner', MODEL) if is_b else ('a-later', PRIORITY_OTHER_MODEL)
+                assert (account, request['model']) == expected, (account, request)
+                # CPA may need the next data frame to flush a data-only delta.
+                done = {'type': 'response.output_text.done', 'text': account}
+                chunks.insert(-1, ('data: ' + json.dumps(done) + '\n\n').encode())
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.send_header('Content-Length', str(sum(map(len, chunks))))
+                self.end_headers()
+                self.wfile.writelines(chunks[:-1])
+                self.wfile.flush()
+                release = normal_release if is_b else priority_a_release
+                assert release.wait(105), 'held synthetic stream timed out'
+                return self.wfile.write(chunks[-1])
+            if priority and '"ping"' in text:
+                priority_probe_replied.set()
+            return self.send(200, b''.join(chunks), 'text/event-stream')
 
     with tempfile.TemporaryDirectory(prefix='qfr-integration-') as directory:
         root = Path(directory)
@@ -311,23 +544,44 @@ def main():
         auths.mkdir()
         plugins.mkdir()
         warmup_state = root / 'warmup-state'
-        if warmup_e2e:
+        journal = warmup_state / 'warmup-journal.json'
+        plugin_settings = ''
+        if member_fixture:
             warmup_state.mkdir(mode=0o700)
-            old_claim = {'81c651f716984e4097d10de619248be434969b74344295e830ad9c93e1ba9d2a': int(time.time()) - 7 * 3600} if upgrade else {}
-            saved = {}
-            if correction:
+            plugin_settings = (f'      warmup_cpa_url: http://127.0.0.1:18318\n'
+                               f'      warmup_state_dir: {warmup_state}\n')
+            files = {'cpa-management.key': 'synthetic-management-key'}
+            if warmup_e2e:
+                plugin_settings += '      warmup_after_reset: true\n'
                 now = int(time.time())
-                old_claim = {corrected_workspace: now - 24 * 3600, corrected_member: now - 120}
-                saved['warmup-cycles.json'] = json.dumps({corrected_member: {'active_end': now + 10800, 'active_read': now - 60}})
-            for filename, value in {'warmup-attempts.lock': '', 'warmup-attempts.json': json.dumps(old_claim), 'cpa-management.key': 'synthetic-management-key', **saved}.items():
+                saved = {}
+                if upgrade:
+                    saved = {member_keys[a]: {'claim': now - 7 * 3600, 'attempted_at': now - 7 * 3600} for a in targets}
+                if correction:
+                    saved[member_keys['b-sooner']] = {'claim': now - 120, 'attempted_at': now - 120,
+                                                     'active_end': now + 10800, 'active_read': now - 60}
+                files.update({'warmup-attempts.lock': '', journal.name: json.dumps(saved)})
+            if args.early_recovery or args.manual_priority:
+                plugin_settings += '      warmup_after_reset: false\n      poll_interval: 1m\n'
+            if args.manual_priority:
+                plugin_settings += '      weekly_reset_priority: false\n'
+            for filename, value in files.items():
                 f = warmup_state / filename
                 f.touch(mode=0o600)
                 f.write_text(value)
-        for account, (priority, _) in accounts.items():
+        for account, (tier, _) in accounts.items():
+            # In priority mode only B can serve MODEL and only A can serve the control model.
+            excluded = [model for model, owner in ((MODEL, 'b-sooner'), (PRIORITY_OTHER_MODEL, 'a-later'))
+                        if account != owner] if priority else []
+            if args.manual_priority and account == 'd-backup':
+                excluded = [PRIORITY_OTHER_MODEL]
+            if args.early_recovery and account in recovery_models:
+                excluded = [model for owner, model in recovery_models.items() if owner != account]
             (auths / (account + '.json')).write_text(json.dumps({
                 'type': 'codex', 'access_token': tokens[account], 'account_id': workspaces[account],
                 'email': account + '@example.invalid', 'expired': '2099-01-01T00:00:00Z',
-                'disabled': False, 'priority': priority}))
+                'disabled': False, 'priority': tier,
+                **({'excluded_models': excluded} if excluded else {})}))
         (plugins / (PLUGIN + '.so')).write_bytes(Path(args.library).read_bytes())
         subprocess.run(['gcc', '-shared', '-fPIC', '/project/tests/competing_scheduler.c', '-o', str(plugins / 'test-scheduler.so')], check=True)
         if args.warmup_probe:
@@ -359,8 +613,7 @@ plugins:
     {PLUGIN}:
       enabled: true
       priority: 100
-{f'      warmup_after_reset: true{chr(10)}      warmup_cpa_url: http://127.0.0.1:18318{chr(10)}      warmup_state_dir: {warmup_state}' if warmup_e2e else ''}
-    test-scheduler:
+{plugin_settings}    test-scheduler:
       enabled: false
       priority: 200
 '''+('''    test-warmup-probe:
@@ -378,13 +631,13 @@ plugins:
                                 env=env, stdout=log, stderr=subprocess.STDOUT)
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-        def api(path, body=None, method=None, management=True):
+        def api(path, body=None, method=None, management=True, timeout=15):
             token = 'synthetic-management-key' if management else 'synthetic-client-key'
             request = urllib.request.Request('http://127.0.0.1:18318' + path,
                 data=None if body is None else json.dumps(body).encode(),
                 headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'},
                 method=method or ('GET' if body is None else 'POST'))
-            with opener.open(request, timeout=15) as response:
+            with opener.open(request, timeout=timeout) as response:
                 return response.read()
 
         def status():
@@ -438,10 +691,103 @@ plugins:
         try:
             wait(ready, 'startup')
             wait(lambda: any(m['id'] == MODEL for m in json.loads(api('/v1/models', management=False))['data']), 'model registration')
+            if args.manual_priority:
+                run_manual_priority(api, status, wait, configure, manual_resets, failures, messages, upstream_requests, errors)
+                return
+            if args.early_recovery:
+                b, a, fallback = 'b-sooner', 'a-later', 'c-third'
+                deadline = time.monotonic() + 280
+
+                def normal(account, text):
+                    raw = api('/v1/responses', {'model': recovery_models[account], 'input': text}, management=False)
+                    return json.loads(raw)['output'][0]['content'][0]['text']
+
+                def cooldowns(account):
+                    files = json.loads(api('/v0/management/auth-files'))['files']
+                    return next(f['cooldowns'] for f in files if f['name'] == account + '.json')
+
+                def weekly_block(account):
+                    return any(d['scope'] == 'credential' and d['reason'] == 'credential_quota'
+                               and d['remaining_seconds'] > 2 * 86400 for d in cooldowns(account))
+
+                def observe(label, check):
+                    rows = {}
+                    def matches():
+                        nonlocal rows
+                        rows = {r['id'].removesuffix('.json'): r for r in json.loads(api(BASE + '/monitor'))['accounts']}
+                        return recovery_models.keys() <= rows.keys() and check(rows)
+                    try:
+                        wait(matches, label, timeout=deadline - time.monotonic())
+                    except AssertionError:
+                        print('RECOVERY FIXTURE', rows, messages, quota_calls, errors, flush=True)
+                        raise
+
+                # Neither an operator pin nor a manual reset: both errors must
+                # originate in real scheduler picks, and CPA retries C normally.
+                wait(lambda: set(recovery_models.values()) <= {m['id'] for m in json.loads(api('/v1/models', management=False))['data']},
+                     'both recovery models registered')
+                failures.update(recovery_models)
+                weekly.update(recovery_models)
+                for account in recovery_models:
+                    assert normal(account, 'QFR_WEEKLY_LIMIT') == fallback, messages
+                    assert weekly_block(account), cooldowns(account)
+                initial = [b, fallback, a, fallback]
+                assert messages == initial, messages
+                observe('weekly exhaustion and CPA cooldown', lambda rows: all(
+                    rows[k].get('routing_status') == 'cooldown' and rows[k]['availability'] == 'exhausted'
+                    and rows[k]['quota']['seven_day']['utilization'] == 100 for k in recovery_models))
+
+                # Only the provider's quota changes. A will still reject its
+                # next request, so its apparent recovery must not stick.
+                failures.remove(b)
+                weekly.clear()
+                activated.update(dict.fromkeys(recovery_models, True))
+                observe('normal requests armed after early refill', lambda rows: all(
+                    rows[k].get('routing_status') == 'trial_ready' and rows[k]['availability'] == 'ready'
+                    and rows[k]['quota']['seven_day']['utilization'] == 0
+                    and not rows[k].get('warmup_status') for k in recovery_models))
+                assert messages == initial and not errors, (messages, errors)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    trial = pool.submit(normal, b, 'QFR_HOLD_TRIAL')
+                    try:
+                        assert normal_started.wait(5), ('B did not win the normal pick', messages)
+                        assert normal(b, 'QFR_CONCURRENT') == fallback, messages
+                        assert not trial.done() and messages == initial + [b, fallback], messages
+                    finally:
+                        normal_release.set()
+                    assert trial.result(timeout=5) == b
+                wait(lambda: not cooldowns(b), 'successful B trial removed cooldown', timeout=5)
+                assert normal(b, 'QFR_AFTER_SUCCESS') == b, messages
+                assert normal(a, 'QFR_FALSE_RECOVERY') == fallback, messages
+                assert weekly_block(a), cooldowns(a)
+                assert normal(a, 'QFR_AFTER_REFUSAL') == fallback, messages
+                expected = initial + [b, fallback, b, a, fallback, fallback]
+                assert messages == expected, messages
+                prompts = ['QFR_WEEKLY_LIMIT'] * 4 + ['QFR_HOLD_TRIAL', 'QFR_CONCURRENT', 'QFR_AFTER_SUCCESS',
+                                                    'QFR_FALSE_RECOVERY', 'QFR_FALSE_RECOVERY', 'QFR_AFTER_REFUSAL']
+                assert all(p in json.dumps(req['input']) for p, req in zip(prompts, upstream_requests, strict=True)), upstream_requests
+                assert not reset_calls and reset_bank[b] == 1 and not errors, (reset_calls, errors)
+                print('PASS early recovery: weekly cooldown, quota-only refill, one normal B trial with concurrent '
+                      'fallback, normal B reuse, second trial 429 and fallback, no reset or extra inference', flush=True)
+                return
             if args.reset_credits:
                 row = lambda: next(a for a in json.loads(api(BASE + '/monitor'))['accounts'] if a['id'] == 'b-sooner.json')
                 a = row()
                 assert a['can_check_resets'] and a['quota']['reset_credits_available'] == 1, a
+                def cpa_row(name):
+                    return next(f for f in json.loads(api('/v0/management/auth-files'))['files'] if f['name'] == name)
+                failures.update({'b-sooner', 'c-third'})
+                exhausted.update({'b-sooner', 'c-third'})
+                for _ in range(4):
+                    try:
+                        api('/v1/responses', {'model': MODEL, 'input': 'Synthetic quota cooldown'}, management=False)
+                    except urllib.error.HTTPError as exc:
+                        assert exc.code == 429, exc.code
+                quota_cooldown = lambda name: any(c['scope'] == 'credential' and c['reason'] == 'credential_quota' for c in cpa_row(name)['cooldowns'])
+                wait(lambda: quota_cooldown('b-sooner.json') and quota_cooldown('c-third.json'), 'synthetic CPA quota cooldowns')
+                failures.clear()
+                wait(lambda: row()['availability'] == 'exhausted', 'exhausted quota before reset', 70)
+                a = row()
                 observed_ms = int(datetime.datetime.fromisoformat(a['quota']['read_at']).timestamp() * 1000)
                 check_path = f"{BASE}/reset-credits?auth_index={a['auth_index']}&observed_at={observed_ms}"
                 try:
@@ -449,28 +795,162 @@ plugins:
                     raise AssertionError('Client key could access reset credits')
                 except urllib.error.HTTPError as exc:
                     assert exc.code in (401, 403), exc.code
+                before_messages = len(messages)
                 checked = json.loads(api(check_path))
-                assert checked['code'] == 'ready' and checked['available_count'] == 1 and reset_calls == [] and messages == [], checked
+                assert checked['code'] == 'ready' and checked['available_count'] == 1 and reset_calls == [] and len(messages) == before_messages, checked
+                assert [c['status'] for c in checked['credits']] == ['available', 'redeemed'], checked
+                assert [c['expires_at'] for c in checked['credits']] == ['2099-01-01T00:00:00Z', '2020-01-01T00:00:00Z'], checked
+                assert [c.get('use_next', False) for c in checked['credits']] == [True, False], checked
+                assert 'fixture-credit' not in json.dumps(checked) and 'fixture-used' not in json.dumps(checked)
                 before = len(quota_calls)
                 result = json.loads(api(BASE + '/reset-credits', {'ticket': checked['ticket']}))
                 assert result['code'] == 'reset', result
                 wait(lambda: row()['quota']['reset_credits_available'] == 0, 'updated reset count')
                 assert quota_calls[before:] == ['b-sooner'], quota_calls[before:]
+                wait(lambda: cpa_row('b-sooner.json')['cooldowns'] == [], 'cleared reset account cooldown')
+                assert quota_cooldown('c-third.json'), 'cleared another account cooldown'
                 try:
                     api(BASE + '/reset-credits', {'ticket': checked['ticket']})
                     raise AssertionError('Duplicate reset ticket was accepted')
                 except urllib.error.HTTPError as exc:
                     assert exc.code == 409 and json.loads(exc.read())['code'] == 'check_again'
                 assert reset_calls == ['b-sooner'] and not errors, (reset_calls, errors)
-                assert message() in accounts
-                print('PASS reset credits: authenticated exact-account read and redeem, one POST, targeted quota refresh, and normal routing', flush=True)
+                assert len(messages) == before_messages, 'reset sent inference'
+                assert message() == 'b-sooner', 'reset account did not resume normal routing'
+                print('PASS reset credits: authenticated exact-account read and redeem, one POST, targeted quota refresh, exact CPA cooldown recovery, and normal routing', flush=True)
                 return
             if warmup_e2e:
                 def view():
                     return json.loads(api(BASE + '/monitor'))
                 def outcome():
                     return {r['id']: r.get('warmup_status') for r in view()['accounts']}
+                def claims():
+                    # Active timers share the journal but are not claims.
+                    return {k: r['claim'] for k, r in json.loads(journal.read_bytes()).items() if r.get('claim')}
+                expected_keys = {member_keys[a] for a in targets}
                 assert not view().get('warmup_error'), view().get('warmup_error')
+                if priority:
+                    def b_row():
+                        return next(r for r in view()['accounts'] if r['id'] == 'b-sooner.json')
+
+                    def open_stream(text, model):
+                        request = urllib.request.Request('http://127.0.0.1:18318/v1/responses',
+                            data=json.dumps({'model': model, 'input': text, 'stream': True}).encode(),
+                            headers={'Authorization': 'Bearer synthetic-client-key', 'Content-Type': 'application/json'})
+                        return opener.open(request, timeout=5)
+
+                    def send_normal(text, model=MODEL, timeout=5):
+                        raw = api('/v1/responses', {'model': model, 'input': text}, management=False, timeout=timeout)
+                        return json.loads(raw)['output'][0]['content'][0]['text']
+
+                    def stream_event(response, kind):
+                        for line in response:
+                            if line.startswith(b'data:') and line[5:].lstrip().startswith(b'{'):
+                                event = json.loads(line[5:])
+                                if event.get('type') == kind:
+                                    return event
+                        raise AssertionError('normal stream missing ' + kind)
+
+                    def in_flight():
+                        activity = json.loads(api('/v8/management/observability/requests/in-flight', timeout=1))
+                        return activity['in_flight']
+
+                    first = wait(lambda: (row := b_row()).get('quota', {}).get('five_hour') and row,
+                                 'idle B quota after CPA model registration')
+                    assert first['quota']['five_hour']['utilization'] == 0 and not first.get('five_hour_idle'), first
+                    assert not probe_started.is_set(), 'B tried warmup before two spaced idle readings'
+                    try:
+                        with open_stream('QFR_PRIORITY_STREAM_B', MODEL) as stream_b:
+                            assert stream_event(stream_b, 'response.output_text.delta')['delta'] == 'b-sooner'
+                            with open_stream('QFR_PRIORITY_STREAM_A', PRIORITY_OTHER_MODEL) as stream_a:
+                                assert stream_event(stream_a, 'response.output_text.delta')['delta'] == 'a-later'
+                                wait(lambda: b_row().get('warmup_status') == 'traffic_in_flight',
+                                     'B deferred while its normal stream was in flight', timeout=82)
+                                second = b_row()
+                                assert second['five_hour_idle'] and second['availability'] == 'ready', second
+                                assert second['quota']['read_at'] != first['quota']['read_at'] and quota_calls.count('b-sooner') >= 2, quota_calls
+                                assert in_flight() == 2 and messages == ['b-sooner', 'a-later'], messages
+                                assert not probe_started.is_set() and not claims(), 'B claimed during its own stream'
+
+                                normal_release.set()
+                                assert stream_event(stream_b, 'response.completed')['response']['status'] == 'completed'
+                                assert probe_started.wait(8), 'B could not warm up while A was still streaming'
+                                assert messages == ['b-sooner', 'a-later', 'b-sooner'], messages
+                                assert in_flight() == 1 and not priority_a_release.is_set(), 'A was no longer streaming'
+                                assert set(claims()) == expected_keys, 'missing B warmup claim'
+
+                                # Only B serves MODEL. Wait until CPA counts the new request,
+                                # then make sure it has not called any provider while B is held.
+                                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                                    started = time.monotonic()
+                                    queued = pool.submit(send_normal, 'QFR_WAIT_FOR_WARMUP')
+                                    wait(lambda: in_flight() == 2, 'B-only request entered CPA', timeout=1)
+                                    assert not priority_b_upstream.wait(.2) and not queued.done(), 'B request did not wait for warmup'
+                                    assert not priority_probe_disconnected.is_set(), 'warmup was no longer held'
+                                    assert time.monotonic() < priority_probe_arrived + PRIORITY_LEASE_SECONDS, 'missed lease overlap'
+                                    assert messages == ['b-sooner', 'a-later', 'b-sooner'], messages
+
+                                    assert send_normal('QFR_OTHER_ACCOUNT_DURING_LEASE', PRIORITY_OTHER_MODEL, timeout=1) == 'a-later'
+                                    assert not priority_b_upstream.is_set() and not priority_probe_disconnected.is_set(), 'A waited for B warmup'
+                                    assert queued.result(timeout=max(0, started + 5 - time.monotonic())) == 'b-sooner'
+                                assert priority_b_upstream.is_set() and priority_probe_disconnected.wait(1), 'router did not cancel the held warmup'
+                                # These sockets are observed by separate fixture threads. Allow
+                                # a small ordering margin; unit tests cover exact lease expiry.
+                                assert priority_b_arrived >= priority_probe_closed - .2, 'B reached upstream before warmup ended'
+                                added = priority_b_arrived - started
+                                assert added <= PRIORITY_LEASE_SECONDS + .25, f'B waited {added:.3f}s before reaching the fixture'
+                                print(f'B reached fake upstream after {added:.3f}s (including local request setup)', flush=True)
+                                assert not priority_probe_replied.is_set() and not errors, errors
+                                assert messages == ['b-sooner', 'a-later', 'b-sooner', 'a-later', 'b-sooner'], messages
+                                priority_a_release.set()
+                                assert stream_event(stream_a, 'response.completed')['response']['status'] == 'completed'
+                    finally:
+                        normal_release.set()
+                        priority_a_release.set()
+                        probe_release.set()
+                    print('PASS warmup priority: B defers during its own stream and warms while A stays active; '
+                          'B-only traffic waits without going upstream, then succeeds after the probe is canceled; '
+                          'A remains available throughout', flush=True)
+                    return
+                if traffic:
+                    in_flight = '/v8/management/observability/requests/in-flight'
+                    credential = lambda name: next(f for f in json.loads(api('/v0/management/auth-files'))['files'] if f['name'] == name)
+                    index_b = credential('b-sooner.json')['auth_index']
+                    def simulate_request(text, timeout=5):
+                        raw = api('/v1/responses', {'model': MODEL, 'input': text, 'stream': True},
+                                  management=False, timeout=timeout)
+                        for line in raw.decode().splitlines():
+                            if line.startswith('data: {'):
+                                event = json.loads(line[6:])
+                                if event.get('type') == 'response.completed':
+                                    return event['response']['output'][0]['content'][0]['text']
+                        raise AssertionError('normal response did not complete')
+                    assert not any(r.get('five_hour_idle') for r in view()['accounts']), 'one reading proved idle'
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        held = pool.submit(simulate_request, 'QFR_HOLD_NORMAL', 100)
+                        try:
+                            assert normal_started.wait(5), 'normal request never reached synthetic account A'
+                            wait(lambda: outcome().get('b-sooner.json') == 'traffic_in_flight', 'idle B defers during A traffic', timeout=82)
+                            row = next(r for r in view()['accounts'] if r['id'] == 'b-sooner.json')
+                            assert row['five_hour_idle'] and row['availability'] == 'ready', row
+                            details = json.loads(api(in_flight + '?auth_index=' + index_b))
+                            assert set(details) == {'in_flight', 'by_provider', 'oldest_started_at'}, details
+                            assert details['in_flight'] == 1 and details['by_provider'] == {'codex': 1}, details
+                            assert messages == ['a-later'] and not claims(), messages
+                        finally:
+                            normal_release.set()
+                        assert held.result(timeout=7) == 'a-later'
+                    try:
+                        assert probe_started.wait(8), 'warmup did not start when CPA became quiet'
+                        assert messages == ['a-later', 'b-sooner'], messages
+                        api('/v0/management/auth-files/status', {'name': 'a-later.json', 'disabled': True}, 'PATCH')
+                        assert simulate_request('Synthetic request while warmup is stalled') == 'b-sooner'
+                        assert messages == ['a-later', 'b-sooner', 'b-sooner'], messages
+                        assert set(claims()) == expected_keys and not errors, errors
+                    finally:
+                        probe_release.set()
+                    print('PASS warmup traffic: held account A is counted even when querying idle B; no warmup or claim under aggregate busy; B warms when A ends; normal B request finishes while the warmup response is held', flush=True)
+                    return
                 assert all((r['quota']['five_hour']['utilization'] == 0) == already_idle for r in view()['accounts']), 'fixture must start in the requested window state'
                 assert not any(r.get('five_hour_idle') for r in view()['accounts']), 'one observation did not prove idle'
                 calls = len(quota_calls)
@@ -479,19 +959,14 @@ plugins:
                 if upgrade:
                     def both_held():
                         results = outcome()
-                        return all(results.get(a + '.json') == 'upgrade_wait' for a in targets)
-                    wait(both_held, 'both members held after upgrade', timeout=255)
-                    holds = json.loads((warmup_state/'warmup-upgrade.json').read_bytes())
-                    assert set(holds) == set(old_claim), holds
-                    record = next(iter(holds.values()))
-                    assert record['claim'] == next(iter(old_claim.values()))
-                    assert 5 * 3600 + 1190 <= record['hold_until'] - int(time.time()) <= 5 * 3600 + 1202, record
-                    assert messages == [], 'upgrade did not block a repeat warmup'
-                    assert message() in targets, 'normal routing failed during upgrade hold'
+                        return all(results.get(a + '.json') == 'already_attempted' for a in targets)
+                    wait(both_held, 'saved member claims held after upgrade', timeout=100)
+                    assert messages == [], 'saved claims did not block a repeat warmup'
+                    assert message() in targets, 'normal routing failed with saved claims'
                     assert len(messages) == 1, messages
-                    assert json.loads((warmup_state/'warmup-attempts.json').read_bytes()) == old_claim
+                    assert json.loads(journal.read_bytes()) == saved
                     assert not view().get('warmup_error')
-                    print('PASS warmup upgrade: saved v0.2.2 workspace claim held both members, created no new claims, and allowed normal routing', flush=True)
+                    print('PASS warmup upgrade: saved journal blocked repeat warmups for both members and allowed normal routing', flush=True)
                     return
                 try:
                     wait(lambda: len(messages) >= len(targets), 'warmup through two idle reads', timeout=255)
@@ -504,11 +979,16 @@ plugins:
                     list_path = '/v0/management/auth-files'
                     row = lambda: next(a for a in json.loads(api(list_path))['files'] if a['name'] == 'b-sooner.json')
                     before = row()
-                    try:
-                        assert probe_started.wait(2), 'probe not in flight'
-                        assert message() == 'b-sooner'
-                    finally:
-                        probe_release.set()
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        try:
+                            assert probe_started.wait(2), 'probe not in flight'
+                            normal = pool.submit(message)
+                            wait(lambda: json.loads(api('/v8/management/observability/requests/in-flight'))['in_flight'] == 1,
+                                 'normal request entered CPA', timeout=1)
+                            assert not normal.done() and messages == ['b-sooner'], 'normal request did not wait on the warming account'
+                        finally:
+                            probe_release.set()
+                        assert normal.result(timeout=3) == 'b-sooner'
                     wait(lambda: outcome().get('b-sooner.json') == 'refused', 'warmup refusal')
                     after = row()
                     for key in ('status', 'cooldowns', 'disabled', 'unavailable', 'priority'):
@@ -523,14 +1003,16 @@ plugins:
                 wait(lambda: targets_in('sent', 'confirmed'), 'warmup completed')
                 exhausted_targets = set(accounts) - targets - free_plans
                 assert all(outcome().get(x + '.json') == 'quota_blocked' for x in exhausted_targets), outcome()
-                state = json.loads((warmup_state/'warmup-attempts.json').read_bytes())
-                expected_keys = {hashlib.sha256(f'codex-member\0{workspaces[a]}\0{a}'.encode()).hexdigest() for a in targets}
-                if correction:
-                    assert state.pop(corrected_workspace) == old_claim[corrected_workspace], state
-                    assert not (warmup_state/'warmup-upgrade.json').exists(), 'legacy hold blocked newer member evidence'
+                state = claims()
                 assert set(state) == expected_keys, state
-                assert all((fixture_reset < claim <= int(time.time())) if already_idle else claim == fixture_reset
-                           for claim in state.values()), state
+                # A sample in the reset grace starts a new idle marker. A later
+                # sample can use the confirmed boundary itself. Neither may
+                # predate the reset or be newer than the actual send.
+                for record in json.loads(journal.read_bytes()).values():
+                    if 'claim' in record:
+                        assert fixture_reset <= record['claim'] <= record['attempted_at'] <= int(time.time()), record
+                        if already_idle:
+                            assert record['claim'] > fixture_reset, record
                 wait(lambda: targets_in('confirmed'), 'two stable post-warmup observations', timeout=220)
                 rows = {r['id']: r for r in view()['accounts']}
                 assert all(rows[x + '.json']['quota']['plan_type'] == 'team' and not rows[x + '.json'].get('five_hour_idle') for x in targets)
@@ -585,6 +1067,8 @@ plugins:
             registered = next(p for p in listing['plugins'] if p['id'] == PLUGIN)
             assert any(menu['path'] == resource for menu in registered['menus']), registered
             assert all(field['name'] != 'mode' for field in registered['config_fields']), 'legacy mode still advertised'
+            mode = next(field for field in registered['config_fields'] if field['name'] == 'routing_mode')
+            assert mode['type'] == 'enum' and mode['default'] == 'tier_priority' and mode['enum_values'] == ['tier_priority', 'earliest_reset'], mode
             before_monitor = len(quota_calls), len(upstream_requests), status()['picks']
             for _ in range(10):
                 monitor = json.loads(api(BASE + '/monitor'))

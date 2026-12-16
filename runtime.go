@@ -60,17 +60,28 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 		p.stop()
 		return success(struct{}{})
 	case pluginabi.MethodSchedulerPick:
-		var req pluginapi.SchedulerPickRequest
+		var req struct {
+			pluginapi.SchedulerPickRequest
+			HostCallbackID string `json:"host_callback_id"`
+		}
 		if err := json.Unmarshal(raw, &req); err != nil {
 			return success(pluginapi.SchedulerPickResponse{})
 		}
 		if e := p.active.Load(); e != nil {
-			return success(e.pick(req))
+			pick := e.pick(req.SchedulerPickRequest)
+			if providerOnly(req.SchedulerPickRequest, "codex") {
+				p.logPick(req.HostCallbackID, req.SchedulerPickRequest, pick)
+			}
+			return success(pick)
 		}
 		return success(pluginapi.SchedulerPickResponse{})
+	case pluginabi.MethodUsageHandle:
+		p.logUsage(raw)
+		return success(struct{}{})
 	case pluginabi.MethodManagementRegister:
 		return success(pluginapi.ManagementRegistrationResponse{
 			Routes: []pluginapi.ManagementRoute{{Method: http.MethodGet, Path: statusPath}, {Method: http.MethodGet, Path: monitorPath},
+				{Method: http.MethodPost, Path: manualPriorityPath},
 				{Method: http.MethodGet, Path: resetCreditsPath}, {Method: http.MethodPost, Path: resetCreditsPath}},
 			Resources: []pluginapi.ResourceRoute{{Path: resourcePath, Menu: "Quota First Router", Description: "Account order, quota health and recent scheduler decisions"}, {Path: resourcePath + ".css"}, {Path: resourcePath + ".js"}},
 		})
@@ -101,6 +112,10 @@ func (p *pluginRuntime) configure(cfg config) {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.resetCtx = ctx
 	e.resetProvider = &resetProvider{client: p.fetcher.client, endpoint: codexResetCreditsURL}
+	e.resetCPA = openCPAConnection(cfg)
+	if e.resetCPA != nil {
+		e.openPriority()
+	}
 	p.cancel = cancel
 	p.done = make(chan struct{})
 	done := p.done
@@ -123,6 +138,10 @@ func (p *pluginRuntime) configure(cfg config) {
 	}
 	go func() {
 		defer close(done)
+		defer e.closePriority()
+		if e.resetCPA != nil {
+			defer e.resetCPA.client.CloseIdleConnections()
+		}
 		defer func() {
 			cancel()
 			if warmupDone != nil {
@@ -167,10 +186,11 @@ func registration() any {
 		pluginapi.Metadata{Name: pluginID, Version: buildVersion, Author: "kazimshah39", GitHubRepository: "https://github.com/kazimshah39/quota-first-router",
 			ConfigFields: []pluginapi.ConfigField{
 				// Expert and setup keys are edited in JSON or YAML.
+				{Name: "routing_mode", Type: pluginapi.ConfigFieldTypeEnum, EnumValues: []string{tierPriority, earliestReset}, Default: tierPriority, Description: "Tier priority uses the highest available tier first. Earliest reset compares five-hour deadlines across all tiers."},
 				{Name: "weekly_reset_priority", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Prefer usable Codex accounts whose weekly quota resets soon, even from a lower tier."},
 				{Name: "weekly_reset_priority_hours", Type: pluginapi.ConfigFieldTypeInteger, Default: defaultWeeklyPriorityHours, Description: "Start prioritizing this many hours before the weekly reset (1–48). Only used when Weekly reset priority is on."},
 				{Name: "warmup_after_reset", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Start idle five-hour Codex windows with a small request. Default model: GPT-6 Luna. Uses a little quota."},
 			}},
-		map[string]bool{"scheduler": true, "scheduler_across_priorities": true, "management_api": true},
+		map[string]bool{"scheduler": true, "scheduler_across_priorities": true, "management_api": true, "usage_plugin": true},
 	}
 }

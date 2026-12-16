@@ -1,18 +1,16 @@
 package main
 
-import (
-	"time"
-)
+import "time"
 
 const (
-	warmupWindow      = 5 * time.Hour
-	warmupResetGrace  = 30 * time.Second
-	warmupMinSample   = 45 * time.Second
-	warmupResetJitter = 5 * time.Second
-	warmupIdleSlack   = 90 * time.Second
-	// Delay between idle samples is measured from the provider observations,
-	// not the dashboard's rendering or scheduler traffic.
-	warmupMaxLateness = 10 * time.Minute
+	warmupWindow       = 5 * time.Hour
+	warmupResetGrace   = 30 * time.Second
+	warmupMinSample    = 45 * time.Second
+	warmupResetJitter  = 5 * time.Second
+	warmupIdleSlack    = 90 * time.Second
+	warmupMaxLateness  = 10 * time.Minute
+	warmupRetryDelay   = 10 * time.Minute
+	warmupRetryExpires = 20 * time.Minute
 )
 
 type warmupWindowState struct {
@@ -24,15 +22,10 @@ type warmupWindowState struct {
 	idleSince     time.Time
 	idlePairStart time.Time
 	activeRead    time.Time
-	correctedAt   time.Time // Fresh sliding readings contradicted a saved future timer.
-	correctedEnd  time.Time // Retained for older readers of the state file.
 }
 
-// observe returns a candidate only after two zero-use observations prove the
-// reset horizon is sliding. A known active boundary identifies a natural
-// reset. Without one, idleSince is a local marker, not a provider cycle ID;
-// the worker must enforce persistent deduplication for any catch-up.
-// Window evidence never affects routing eligibility or ranking.
+// Two sliding readings prove idle. A saved deadline identifies an earlier
+// active window, but never overrides current quota evidence.
 func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.Duration) time.Time {
 	if s.warmupAccountKey == "" || s.warmupAccountKey != w.key {
 		*w = warmupWindowState{key: s.warmupAccountKey}
@@ -59,7 +52,6 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 			w.activeEnds = ends
 		}
 		w.activeRead = s.ReadAt
-		w.clearCorrection()
 		w.breakIdleEvidence()
 		return time.Time{}
 	}
@@ -73,7 +65,8 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 		w.sampleRead, w.sampleEnds = s.ReadAt, ends
 		return time.Time{}
 	}
-	looksIdle := warmupClose(remaining-warmupWindow, warmupIdleSlack) && drift > 0 && warmupClose(drift-elapsed, warmupResetJitter)
+	looksIdle := warmupClose(w.sampleEnds.Sub(w.sampleRead)-warmupWindow, warmupIdleSlack) &&
+		warmupClose(remaining-warmupWindow, warmupIdleSlack) && drift > 0 && warmupClose(drift-elapsed, warmupResetJitter)
 	if !looksIdle {
 		w.idleSince, w.idlePairStart = time.Time{}, time.Time{}
 	}
@@ -84,37 +77,20 @@ func (w *warmupWindowState) observe(s quotaSnapshot, now time.Time, maxAge time.
 				w.idleSince = w.sampleRead
 			}
 		}
-		if !looksIdle && warmupClose(drift, warmupResetJitter) {
+		if !looksIdle && remaining <= warmupWindow+warmupResetJitter && warmupClose(drift, warmupResetJitter) {
 			w.activeRead = s.ReadAt
 			// A window can be active even when its usage rounds to zero.
 			w.activeEnds = ends
-			w.clearCorrection()
 		}
 		w.sampleRead, w.sampleEnds = s.ReadAt, ends
 	}
 	if w.idleSince.IsZero() {
 		return time.Time{}
 	}
-	if w.activeEnds.After(s.ReadAt) && w.idlePairStart.After(w.activeRead) &&
-		!warmupClose(ends.Sub(w.activeEnds), warmupResetJitter) {
-		// Both fresh readings contradict a still-future fixed deadline.
-		// Keep one marker for the corrected idle episode, not one per poll.
-		w.correctedAt, w.correctedEnd, w.activeEnds = s.ReadAt, w.activeEnds, time.Time{}
+	if !w.activeEnds.IsZero() && !w.idlePairStart.Before(w.activeEnds.Add(warmupResetGrace)) {
+		return w.activeEnds
 	}
-	if !w.correctedAt.IsZero() {
-		return w.correctedAt
-	}
-	if w.activeEnds.IsZero() {
-		return w.idleSince
-	}
-	if w.idlePairStart.Before(w.activeEnds.Add(warmupResetGrace)) {
-		return time.Time{}
-	}
-	return w.activeEnds
-}
-
-func (w *warmupWindowState) clearCorrection() {
-	w.correctedAt, w.correctedEnd = time.Time{}, time.Time{}
+	return w.idleSince
 }
 
 // A failed read breaks the two-sample idle proof, not the known active cycle.

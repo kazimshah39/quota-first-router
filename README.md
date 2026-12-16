@@ -1,6 +1,6 @@
 # Quota First Router
 
-A Codex OAuth scheduler plugin for **CLIProxyAPI 8.1.0**. By default it preserves your account tiers and uses the account whose **five-hour quota resets soonest within the highest usable tier**.
+A Codex OAuth scheduler plugin for **CLIProxyAPI**. This development preview uses the [matched 8.1.13 host](host/README.md). By default it preserves your account tiers and uses the account whose **five-hour quota resets soonest within the highest usable tier**.
 
 ## Example
 
@@ -11,17 +11,22 @@ A Codex OAuth scheduler plugin for **CLIProxyAPI 8.1.0**. By default it preserve
 | 20 | C | 5 minutes | 0% | Skipped |
 | 10 | D | 10 minutes | 80% | Only when tier 20 has no usable account |
 
-Higher numeric priority means a higher tier. The plugin never changes priorities, credentials, or quota. Requests already running are not moved. By default, newly available higher-tier accounts take precedence on new selections. For immediate operator removal, disable an account: CPA may retain deleted files in its live roster until watcher reconciliation; the plugin removes its cache entry when the host roster drops it.
+Set **Routing mode** (`routing_mode`) to `earliest_reset` and D wins this example instead: it resets in ten minutes. Its priority stays 10. Use the pin on an eligible row for a router-wide **Manual priority** until the current five-hour window ends. [Setup and limits](docs/operations.md#manual-priority).
+
+Higher numeric priority means a higher tier. The scheduler never changes priorities or credentials. Requests already running are not moved. By default, newly available higher-tier accounts take precedence on new selections. For immediate operator removal, disable an account: CPA may retain deleted files in its live roster until watcher reconciliation; the plugin removes its cache entry when the host roster drops it.
 
 ## Rules
 
 - Only requests exclusively routed to **Codex** are handled. Claude and mixed-provider requests use CPA's router unchanged.
 - CPA filters model eligibility, authentication, cooldowns, disabled accounts, attempted accounts, and explicit account pinning before offering candidates.
 - Fresh exhausted five-hour, weekly/monthly, or applicable model-specific windows exclude an account. All accounts exhausted means CPA's normal no-capacity error, not an upstream attempt with a known-empty account.
-- Optional **Weekly reset priority** (`weekly_reset_priority: true`): prefer a fresh, usable account with a confirmed weekly reset within the configured window (12 hours by default), even across tiers. For example, a priority-10 account resetting weekly in 8 hours beats a priority-20 account resetting next week. The earliest weekly deadline wins; ties use tier, then the five-hour reset, then credential ID. If none qualifies, the default order applies. Expired, monthly and model-only windows never trigger this rule.
-- Within the highest usable tier: nearest future five-hour reset first; equal times use credential ID; known reset times precede unknown reset times with otherwise known available quota. Some Codex plans expose only a monthly window: when the quota response explicitly says `allowed: true`, those accounts remain usable but sort after accounts with a known five-hour reset in the same tier.
-- If any candidate's quota is unknown/stale in the highest usable tier, delegate to CPA rather than accidentally skip that tier. Exclusions for other fresh exhausted accounts still apply. Ranking is not guaranteed during this fallback.
+- **Manual priority** prefers the selected member for new requests if CPA offers it normally. It takes precedence over weekly and mode ranking but never locks traffic to that member. Click **Resume automatic** to cancel.
+- Optional **Weekly reset priority** (`weekly_reset_priority: true`): prefer a fresh, usable account with a confirmed weekly reset within the configured window (12 hours by default), even across tiers. For example, a priority-10 account resetting weekly in 8 hours beats a priority-20 account resetting next week. The earliest weekly deadline wins; ties use the configured routing mode. If none qualifies, that mode applies to all usable accounts. Expired, monthly and model-only windows never trigger this rule.
+- **Tier priority** — within the highest usable tier: nearest future five-hour reset first; equal times use credential ID; known reset times precede unknown reset times with otherwise known available quota. Some Codex plans expose only a monthly window: when the quota response explicitly says `allowed: true`, those accounts remain usable but sort after accounts with a known five-hour reset in the same tier.
+- In Tier priority, if any candidate's quota is unknown/stale in the highest usable tier, delegate to CPA rather than accidentally skip that tier. Exclusions for other fresh exhausted accounts still apply. Ranking is not guaranteed during this fallback.
+- **Earliest reset** ranks known usable accounts across all tiers by five-hour reset, active before idle and missing timestamps last. Ties use credential ID, never priority or remaining percentage. Unknown quota only delegates if no known usable choice remains.
 - After a reset timestamp passes, request a new observation; do not infer replenishment from a clock alone. Until refreshed, that snapshot is unknown (fail open to CPA).
+- [Early refill recovery](docs/operations.md#automatic-quota-recovery) uses two fresh readings and the next normally ranked request. A completed response can lift the matching CPA quota hold. No test prompt or automatic credit redemption is involved.
 - Quota polling only reads provider usage. Optional [five-hour warmup](docs/operations.md#optional-codex-warmup) is off by default. It remembers confirmed resets across restarts and can send a small account-pinned request when two fresh checks still show an eligible idle timer.
 
 ## Build and checks
@@ -85,6 +90,7 @@ Before upgrading an older shadow installation, disable it and remove its legacy 
 
 | Key | Default | Allowed / meaning |
 |---|---|---|
+| `routing_mode` | `tier_priority` | `tier_priority` or `earliest_reset` |
 | `weekly_reset_priority` | `false` | Prefer usable accounts with a weekly reset within the configured window, across tiers. |
 | `weekly_reset_priority_hours` | `12` | Whole hours from 1 to 48. Used only when weekly reset priority is on. |
 | `poll_interval` | `1m` | `1m`–`1h` |
@@ -92,7 +98,7 @@ Before upgrading an older shadow installation, disable it and remove its legacy 
 | `request_timeout` | `10s` | `1s`–`30s`, quota GET timeout |
 | `proxy_url` | unset | Mirror CPA's `requests.proxy-url` when set; per-account proxy overrides it. `direct` explicitly disables environment proxies. |
 
-The worker reconciles the roster and reset deadlines every 30 seconds and polls sequentially with bounded timeouts/backoff. Normal requests only read cached snapshots. 401/403 invalidates a snapshot; transient polling errors preserve the last success until `max_age`.
+The worker wakes for the next due quota check or after 30 seconds to check the roster, whichever comes first. It polls sequentially with bounded timeouts and backoff. Normal requests only read cached snapshots. 401/403 invalidates a snapshot; transient polling errors preserve the last success until `max_age`.
 
 **Proxy limitation:** CPA's lifecycle configuration does not expose its global upstream proxy to this native plugin. Configure `proxy_url` explicitly when CPA uses `requests.proxy-url`. Per-account `proxy_url` is respected; otherwise Go's environment proxy policy applies. Custom account `base_url` is explicitly unsupported for quota polling and reported, never silently bypassed. Redirects are refused.
 

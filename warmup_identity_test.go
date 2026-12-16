@@ -79,9 +79,10 @@ func TestWarmupMonitorFlagsAmbiguousIdentity(t *testing.T) {
 			t.Errorf("%s: status %s, availability %s", a.ID, a.WarmupStatus, a.Availability)
 		}
 	}
-	for _, c := range e.warmupCandidates() {
-		if got := e.warmupStillReady(c); got != (c.id == "b") {
-			t.Errorf("%s: allowed = %t", c.id, got)
+	for id, s := range e.states {
+		c := warmupCandidate{id: id, index: id, key: s.Snapshot.warmupAccountKey, cycle: s.WarmupCycle, first: s.WarmupWindow.idlePairStart}
+		if got := e.warmupStillReady(c); got != (id == "b") {
+			t.Errorf("%s: allowed = %t", id, got)
 		}
 	}
 }

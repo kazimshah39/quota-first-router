@@ -61,10 +61,13 @@ type quotaSnapshot struct {
 
 	// Warmup needs explicit provider evidence. In particular, the legacy
 	// routing parser can infer the first window's duration from its position.
-	warmupFiveHourReported bool
-	warmupAbsoluteReset    bool
-	warmupProviderAllows   bool
-	warmupAccountKey       string
+	warmupFiveHourReported     bool
+	warmupAbsoluteReset        bool
+	warmupProviderAllows       bool
+	warmupAccountKey           string
+	tokenDigest                string
+	recoveryFive, recoveryWeek *quotaReading
+	ambiguous                  bool
 }
 
 func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
@@ -94,10 +97,29 @@ func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
 			return quotaSnapshot{}, errors.New("invalid_codex_window")
 		}
 		seconds, reported := numberValue(wraw, "limit_window_seconds", "limitWindowSeconds")
-		if reported && seconds == 604800 && s.weeklyPriorityWindow == nil {
-			s.weeklyPriorityWindow = &w
+		end, absolute := numberValue(wraw, "reset_at", "resetAt")
+		if !reported || !absolute || end != math.Trunc(end) || (seconds != 18000 && seconds != 604800) {
+			s.ambiguous = true
+		}
+		if reported && seconds == 604800 {
+			if s.weeklyPriorityWindow != nil {
+				s.ambiguous = true
+				s.weeklyPriorityWindow = nil
+			} else {
+				s.weeklyPriorityWindow = &w
+			}
+			if absolute {
+				s.recoveryWeek = &quotaReading{*w.Utilization, int64(end)}
+			}
 		}
 		if kind == "five_hour" {
+			if s.FiveHour != nil {
+				s.ambiguous = true
+				s.Windows = append(s.Windows, *s.FiveHour)
+			}
+			if absolute && seconds == 18000 {
+				s.recoveryFive = &quotaReading{*w.Utilization, int64(end)}
+			}
 			s.warmupFiveHourReported = s.FiveHour == nil && reported && seconds == 18000
 			_, s.warmupAbsoluteReset = numberValue(wraw, "reset_at", "resetAt")
 			s.FiveHour = &w
@@ -168,6 +190,7 @@ func parseCodexQuota(raw []byte, now time.Time) (quotaSnapshot, error) {
 			}
 			name := strings.ToLower(strings.TrimSpace(stringValue(m, "normal_model_slug", "normalModelSlug", "limit_name", "limitName", "metered_feature", "id")))
 			if name == "" {
+				s.ambiguous = true
 				continue
 			}
 			r, exists := mapValue(m, "rate_limit", "rateLimit")
@@ -328,7 +351,7 @@ func (s quotaSnapshot) availability(model string, now time.Time, maxAge time.Dur
 	}
 	model = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "codex/")
 	for name, ws := range s.Models {
-		if model == name {
+		if model == name || strings.HasPrefix(model, name+"(") {
 			windows = append(windows, ws...)
 		}
 	}

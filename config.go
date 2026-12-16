@@ -34,7 +34,13 @@ func (h *weeklyPriorityHours) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+const (
+	tierPriority  = "tier_priority"
+	earliestReset = "earliest_reset"
+)
+
 type config struct {
+	RoutingMode              string              `yaml:"routing_mode" json:"-"`
 	PollInterval             time.Duration       `yaml:"poll_interval" json:"-"`
 	MaxAge                   time.Duration       `yaml:"max_age" json:"-"`
 	RequestTimeout           time.Duration       `yaml:"request_timeout" json:"-"`
@@ -53,7 +59,7 @@ func decodeConfig(raw []byte) (config, error) {
 	input := struct {
 		config     `yaml:",inline"`
 		LegacyMode string `yaml:"mode"`
-	}{config: config{PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel, WeeklyResetPriorityHours: defaultWeeklyPriorityHours}}
+	}{config: config{RoutingMode: tierPriority, PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel, WeeklyResetPriorityHours: defaultWeeklyPriorityHours}}
 	if len(raw) != 0 {
 		if err := yaml.Unmarshal(raw, &input); err != nil {
 			if errors.Is(err, errWeeklyPriorityHours) {
@@ -67,6 +73,9 @@ func decodeConfig(raw []byte) (config, error) {
 		return config{}, errors.New("legacy mode must be removed before enabling the plugin")
 	}
 	cfg := input.config
+	if cfg.RoutingMode != tierPriority && cfg.RoutingMode != earliestReset {
+		return config{}, errors.New("routing_mode must be tier_priority or earliest_reset")
+	}
 	if strings.TrimSpace(cfg.WarmupModel) == "" {
 		cfg.WarmupModel = defaultWarmupModel
 	}

@@ -1,19 +1,25 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 const warmupKeyFile = "cpa-management.key"
 const warmupAuthFiles = "/v0/management/auth-files"
-const warmupInFlight = "/v8/management/observability/requests/in-flight"
+const warmupPriorityPath = "/v8/management/routing/warmup-priority"
+const warmupPriorityLimit = 3 * time.Second
 
 const warmupHTTPMax = 8 * 1024 * 1024
 
@@ -25,6 +31,24 @@ type warmupCPA struct {
 	client   *http.Client
 	endpoint string
 	key      string
+}
+
+// Open existing CPA connection settings without starting warmup or opening its ledger.
+func openCPAConnection(cfg config) *warmupCPA {
+	if !validWarmupEndpoint(cfg.WarmupEndpoint) || !filepath.IsAbs(cfg.WarmupDirectory) {
+		return nil
+	}
+	info, err := os.Lstat(cfg.WarmupDirectory)
+	if err != nil || !info.IsDir() || !warmupPrivateMode(info.Mode(), true) {
+		return nil
+	}
+	root, err := os.OpenRoot(cfg.WarmupDirectory)
+	if err != nil {
+		return nil
+	}
+	defer root.Close()
+	cpa, _ := newWarmupCPA(cfg.WarmupEndpoint, root)
+	return cpa
 }
 
 func newWarmupCPA(endpoint string, root *os.Root) (*warmupCPA, error) {
@@ -46,12 +70,19 @@ func newWarmupCPA(endpoint string, root *os.Root) (*warmupCPA, error) {
 }
 
 func (c *warmupCPA) get(ctx context.Context, path string, result any) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.endpoint+path, nil)
+	return c.request(ctx, http.MethodGet, path, nil, result)
+}
+
+func (c *warmupCPA) request(ctx context.Context, method, path string, body []byte, result any) error {
+	req, err := http.NewRequestWithContext(ctx, method, c.endpoint+path, bytes.NewReader(body))
 	if err != nil {
 		return errWarmupTransport
 	}
 	req.Header.Set("Authorization", "Bearer "+c.key)
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		return errWarmupTransport
@@ -67,35 +98,71 @@ func (c *warmupCPA) get(ctx context.Context, path string, result any) error {
 	return nil
 }
 
-func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model string) (string, error) {
+type cpaCooldown struct {
+	Scope      string    `json:"scope"`
+	Model      string    `json:"model_key"`
+	Reason     string    `json:"reason"`
+	RetryAt    time.Time `json:"retry_at"`
+	HTTPStatus int       `json:"http_status"`
+	Backoff    int       `json:"backoff_level"`
+}
+
+type cpaAccount struct {
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Index       string         `json:"auth_index"`
+	Provider    string         `json:"provider"`
+	AccountType string         `json:"account_type"`
+	Disabled    *bool          `json:"disabled"`
+	Unavailable *bool          `json:"unavailable"`
+	RuntimeOnly *bool          `json:"runtime_only"`
+	Status      string         `json:"status"`
+	Cooldowns   *[]cpaCooldown `json:"cooldowns"`
+}
+
+func (r cpaAccount) localCodex() bool {
+	return r.Provider == "codex" && r.AccountType == "oauth" && r.Disabled != nil && !*r.Disabled &&
+		r.Unavailable != nil && r.RuntimeOnly != nil && !*r.RuntimeOnly && r.Cooldowns != nil
+}
+
+func (c *warmupCPA) account(ctx context.Context, a warmupPinnedAccount) (cpaAccount, error) {
 	var files struct {
-		Files []struct {
-			Name        string             `json:"name"`
-			Index       string             `json:"auth_index"`
-			Provider    string             `json:"provider"`
-			AccountType string             `json:"account_type"`
-			Disabled    *bool              `json:"disabled"`
-			Unavailable *bool              `json:"unavailable"`
-			RuntimeOnly *bool              `json:"runtime_only"`
-			Status      string             `json:"status"`
-			Cooldowns   *[]json.RawMessage `json:"cooldowns"`
-		} `json:"files"`
+		Files []cpaAccount `json:"files"`
 	}
 	if err := c.get(ctx, warmupAuthFiles, &files); err != nil {
-		return "cpa_unavailable", err
+		return cpaAccount{}, err
 	}
-	var count int
+	var selected cpaAccount
 	for _, r := range files.Files {
-		if r.Name != a.name || r.Index != a.index {
+		if r.Index != a.index {
 			continue
 		}
-		if r.Provider != "codex" || r.AccountType != "oauth" || r.Status != "active" || r.Disabled == nil || *r.Disabled || r.Unavailable == nil || *r.Unavailable || r.RuntimeOnly == nil || *r.RuntimeOnly || r.Cooldowns == nil || len(*r.Cooldowns) != 0 {
-			return "credential_unavailable", nil
+		if selected.Index != "" || r.Name != a.name {
+			return cpaAccount{}, nil
 		}
-		count++
+		selected = r
 	}
-	if count != 1 {
-		return "credential_unavailable", nil
+	return selected, nil
+}
+
+func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model string, now time.Time) (string, time.Time, error) {
+	r, err := c.account(ctx, a)
+	if err != nil {
+		return "cpa_unavailable", time.Time{}, err
+	}
+	if !r.localCodex() || r.Status != "active" || *r.Unavailable || len(*r.Cooldowns) != 0 {
+		if r.localCodex() && (r.Status == "active" || r.Status == "error") {
+			var retry time.Time
+			for _, d := range *r.Cooldowns {
+				if (d.Scope == "credential" && d.Model == "" || d.Scope == "model" && strings.EqualFold(d.Model, model)) && d.RetryAt.After(retry) {
+					retry = d.RetryAt
+				}
+			}
+			if retry.After(now) {
+				return "account_cooldown", retry, nil
+			}
+		}
+		return "credential_unavailable", time.Time{}, nil
 	}
 	var supported struct {
 		Models []struct {
@@ -103,24 +170,39 @@ func (c *warmupCPA) eligible(ctx context.Context, a warmupPinnedAccount, model s
 		} `json:"models"`
 	}
 	if err := c.get(ctx, warmupAuthFiles+"/models?"+url.Values{"name": {a.name}}.Encode(), &supported); err != nil {
-		return "cpa_unavailable", err
+		return "cpa_unavailable", time.Time{}, err
 	}
 	for _, registered := range supported.Models {
 		if registered.ID == model {
-			return "", nil
+			return "", time.Time{}, nil
 		}
 	}
-	return "model_unavailable", nil
+	return "model_unavailable", time.Time{}, nil
 }
 
-// Standalone CPA reports request counts, not credential-level activity.
-// Defer for any in-flight work rather than risk guessing which account it uses.
-func (c *warmupCPA) busy(ctx context.Context) (bool, error) {
-	var r struct {
-		InFlight *int64 `json:"in_flight"`
+type warmupHandoffRequest struct {
+	Action      string `json:"action"`
+	Grant       string `json:"grant,omitempty"`
+	ID          string `json:"auth_id,omitempty"`
+	Index       string `json:"auth_index,omitempty"`
+	Member      string `json:"member,omitempty"`
+	Model       string `json:"model,omitempty"`
+	TokenDigest string `json:"token_digest,omitempty"`
+}
+
+func (c *warmupCPA) handoff(ctx context.Context, request warmupHandoffRequest) (string, string) {
+	var reply struct {
+		Code  string `json:"code"`
+		Grant string `json:"grant"`
 	}
-	if err := c.get(ctx, warmupInFlight, &r); err != nil || r.InFlight == nil || *r.InFlight < 0 {
-		return true, errWarmupTransport
+	body, err := json.Marshal(request)
+	if err != nil || c.request(ctx, http.MethodPost, warmupPriorityPath, body, &reply) != nil {
+		return "unavailable", ""
 	}
-	return *r.InFlight != 0, nil
+	return reply.Code, reply.Grant
+}
+
+func (c *warmupCPA) acquire(ctx context.Context, a warmupCandidate, cred credential, model string) (string, string) {
+	digest := sha256.Sum256([]byte(cred.AccessToken))
+	return c.handoff(ctx, warmupHandoffRequest{Action: "acquire", ID: a.id, Index: a.index, Member: a.key, Model: model, TokenDigest: hex.EncodeToString(digest[:])})
 }

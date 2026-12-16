@@ -1,30 +1,43 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/gofrs/flock"
 )
 
 const warmupLedgerLimit = 4096
-const warmupLedgerBytes = 512 * 1024
-const warmupLedgerFile = "warmup-attempts.json"
+const warmupLedgerBytes = 1024 * 1024
+const warmupLedgerFile = "warmup-journal.json"
 const warmupLedgerLock = "warmup-attempts.lock"
 
 var errWarmupLedger = errors.New("warmup_state_unavailable")
 
+// One record per workspace + user digest. All timestamps are Unix seconds.
+// Only the worker writes. Readers see a complete snapshot after fsync/rename.
+type warmupRecord struct {
+	ActiveEnd    int64 `json:"active_end,omitempty"`
+	ActiveRead   int64 `json:"active_read,omitempty"`
+	Claim        int64 `json:"claim,omitempty"`
+	AttemptedAt  int64 `json:"attempted_at,omitempty"`
+	RetryPending bool  `json:"retry_pending,omitempty"`
+}
+
 type warmupLedger struct {
 	root    *os.Root
 	lock    *flock.Flock
-	retries map[string]warmupRetryRecord
-	cycles  warmupCycles
-	upgrade map[string]warmupUpgradeRecord
+	mu      sync.RWMutex
+	records map[string]warmupRecord
 }
 
 // State is provisioned explicitly, so deleting the journal cannot silently reset
@@ -54,16 +67,7 @@ func openWarmupLedger(dir string) (*warmupLedger, error) {
 		return fail()
 	}
 	l := &warmupLedger{root: root, lock: lock}
-	claims, err := l.read()
-	if err == nil {
-		l.retries, err = l.readRetries(claims)
-	}
-	if err == nil {
-		l.cycles.records, err = l.readCycles()
-	}
-	if err == nil {
-		l.upgrade, err = l.readUpgrade()
-	}
+	l.records, err = l.read()
 	if err != nil {
 		l.close()
 		return nil, errWarmupLedger
@@ -90,7 +94,20 @@ func openWarmupRegular(root *os.Root, name string) (*os.File, error) {
 
 func (l *warmupLedger) close() { l.lock.Unlock(); l.root.Close() }
 
-func (l *warmupLedger) read() (map[string]int64, error) {
+func validWarmupKey(key string) bool {
+	raw, err := hex.DecodeString(key)
+	return err == nil && len(raw) == 32 && strings.ToLower(key) == key
+}
+
+func (r warmupRecord) valid() bool {
+	const last = 253402300799
+	return (r.ActiveRead > 0 || r.Claim > 0) && r.ActiveRead >= 0 && r.ActiveEnd <= last &&
+		((r.ActiveRead == 0 && r.ActiveEnd == 0) || (r.ActiveRead > 0 && r.ActiveEnd > r.ActiveRead && r.ActiveEnd-r.ActiveRead <= int64((warmupWindow+warmupResetJitter)/time.Second))) &&
+		((r.Claim == 0 && r.AttemptedAt == 0 && !r.RetryPending) || (r.Claim > 0 && r.Claim <= r.AttemptedAt && r.AttemptedAt <= last)) &&
+		(!r.RetryPending || r.ActiveRead <= r.AttemptedAt)
+}
+
+func (l *warmupLedger) read() (map[string]warmupRecord, error) {
 	f, err := openWarmupRegular(l.root, warmupLedgerFile)
 	if err != nil {
 		return nil, errWarmupLedger
@@ -100,68 +117,116 @@ func (l *warmupLedger) read() (map[string]int64, error) {
 	if err != nil || len(data) > warmupLedgerBytes {
 		return nil, errWarmupLedger
 	}
-	var entries map[string]int64
-	if json.Unmarshal(data, &entries) != nil || entries == nil || len(entries) > warmupLedgerLimit {
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	var entries map[string]warmupRecord
+	if d.Decode(&entries) != nil || d.Decode(new(any)) != io.EOF || entries == nil || len(entries) > warmupLedgerLimit {
 		return nil, errWarmupLedger
 	}
-	for key, cycle := range entries {
-		if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 32 || cycle <= 0 || cycle > 253402300799 {
+	for k, r := range entries {
+		if !validWarmupKey(k) || !r.valid() {
 			return nil, errWarmupLedger
 		}
 	}
 	return entries, nil
 }
 
-// One record per provider account prevents replay across failures, restarts,
-// and duplicate credential files. Keep old records: an unanchored idle window
-// has no trustworthy new cycle ID on its own. A verified weekly recovery
-// can also supply a real provider boundary.
-func (l *warmupLedger) claim(key string, cycle, now time.Time, anchored bool) (bool, error) {
-	entries, err := l.read()
-	if err != nil {
-		return false, errWarmupLedger
-	}
-	return l.claimWithEntries(entries, key, cycle, now, anchored)
+func (l *warmupLedger) record(key string) warmupRecord {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.records[key]
 }
 
-func (l *warmupLedger) claimWithEntries(entries map[string]int64, key string, cycle, now time.Time, anchored bool) (bool, error) {
-	if decoded, err := hex.DecodeString(key); err != nil || len(decoded) != 32 || cycle.Unix() <= 0 || cycle.After(now) {
-		return false, errWarmupLedger
+// No disk I/O under the engine or reader lock. Never recreate a missing
+// journal or overwrite changes made outside the single locked writer.
+func (l *warmupLedger) update(changes map[string]warmupRecord) error {
+	if len(changes) == 0 {
+		return nil
 	}
-	last, exists := entries[key]
-	if exists && (!anchored || cycle.Unix() <= last+int64(warmupResetJitter/time.Second)) {
-		return false, nil
+	next, err := l.read()
+	if err != nil || !maps.Equal(next, l.records) {
+		return errWarmupLedger
 	}
-	if !exists && len(entries) >= warmupLedgerLimit {
-		return false, errWarmupLedger
+	for key, r := range changes {
+		if r == (warmupRecord{}) {
+			delete(next, key)
+			continue
+		}
+		if !validWarmupKey(key) || !r.valid() {
+			return errWarmupLedger
+		}
+		next[key] = r
 	}
-	entries[key] = cycle.Unix()
-	if err := l.write(warmupLedgerFile, entries); err != nil {
-		return false, err
+	if len(next) > warmupLedgerLimit || l.write(next) != nil {
+		return errWarmupLedger
 	}
-	delete(l.retries, key) // An old retry record cannot apply to the new claim.
-	return true, nil
+	l.mu.Lock()
+	l.records = next
+	l.mu.Unlock()
+	return nil
+}
+
+func (l *warmupLedger) put(key string, r warmupRecord) error {
+	return l.update(map[string]warmupRecord{key: r})
+}
+
+// A claim consumes the entire idle episode. A later observed active timer
+// is the only way to reopen it; elapsed time or a weekly refill never is.
+func (r warmupRecord) available() bool { return r.Claim == 0 || r.ActiveRead > r.AttemptedAt }
+
+func (r warmupRecord) retryReady(first, now time.Time) bool {
+	at := time.Unix(r.AttemptedAt, 0)
+	return r.RetryPending && !first.Before(at.Add(warmupRetryDelay)) && now.Before(at.Add(warmupRetryExpires))
+}
+
+// Reserve before commit. Only the caller that knows transport never ran may
+// restore the exact previous record. Crashing here consumes the slot.
+func (l *warmupLedger) reserve(c warmupCandidate, now time.Time) (func() error, error) {
+	prior := l.record(c.key)
+	next := prior
+	if c.retry {
+		if prior.Claim != c.cycle.Unix() || !prior.retryReady(c.first, now) {
+			return nil, nil
+		}
+		next.RetryPending = false
+	} else {
+		if !prior.available() || c.cycle.Unix() <= prior.Claim || c.cycle.After(now) {
+			return nil, nil
+		}
+		next.Claim = c.cycle.Unix()
+		next.AttemptedAt = now.Unix()
+		next.RetryPending = false
+	}
+	if err := l.put(c.key, next); err != nil {
+		return nil, err
+	}
+	return func() error { return l.put(c.key, prior) }, nil
 }
 
 // A stable temp name is safe under the ledger's exclusive lock.
-func (l *warmupLedger) write(name string, entries any) error {
+func (l *warmupLedger) write(entries map[string]warmupRecord) error {
 	raw, err := json.Marshal(entries)
-	if err != nil || len(raw) > warmupStateBytes(name) {
+	if err != nil || len(raw) > warmupLedgerBytes {
 		return errWarmupLedger
 	}
+	return writePrivateState(l.root, warmupLedgerFile, raw)
+}
+
+// The caller holds the per-file writer lock. Never replace a loaded file in place.
+func writePrivateState(root *os.Root, name string, raw []byte) error {
 	tmp := name + ".tmp"
-	if err = l.root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := root.Remove(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errWarmupLedger
 	}
-	f, err := l.root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return errWarmupLedger
 	}
-	defer l.root.Remove(tmp)
+	defer root.Remove(tmp)
 	_, writeErr := f.Write(raw)
 	syncErr := f.Sync()
 	closeErr := f.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil || replaceWarmupLedger(l.root, tmp, name) != nil {
+	if writeErr != nil || syncErr != nil || closeErr != nil || replaceWarmupLedger(root, tmp, name) != nil {
 		return errWarmupLedger
 	}
 	return nil

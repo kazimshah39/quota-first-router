@@ -31,11 +31,17 @@ type monitorAccount struct {
 	QuotaDetailsTruncated int            `json:"quota_details_truncated,omitempty"`
 	Availability          string         `json:"availability"`
 	FreePlanExcluded      bool           `json:"free_plan_excluded,omitempty"`
+	RoutingStatus         string         `json:"routing_status,omitempty"`
+	RoutingUntil          *time.Time     `json:"routing_until,omitempty"`
 	WarmupStatus          string         `json:"warmup_status,omitempty"`
+	WarmupCooldownUntil   *time.Time     `json:"warmup_cooldown_until,omitempty"`
 	FiveHourIdle          bool           `json:"five_hour_idle,omitempty"`
+	PriorityKey           string         `json:"priority_key,omitempty"`
 	CanCheckResets        bool           `json:"can_check_resets,omitempty"`
 }
 type monitorSnapshot struct {
+	RoutingMode              string              `json:"routing_mode"`
+	ManualPriority           *priorityView       `json:"manual_priority,omitempty"`
 	Version                  string              `json:"version"`
 	SelectionPolicy          string              `json:"selection_policy"`
 	WeeklyResetPriorityHours weeklyPriorityHours `json:"weekly_reset_priority_hours"`
@@ -58,16 +64,17 @@ type monitorSnapshot struct {
 
 func (e *engine) monitor() monitorSnapshot {
 	now := e.now()
-	s := monitorSnapshot{Version: buildVersion, SelectionPolicy: selectionPolicy(e.cfg.WeeklyResetPriority), WeeklyResetPriorityHours: e.cfg.WeeklyResetPriorityHours, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
+	s := monitorSnapshot{Version: buildVersion, RoutingMode: e.cfg.RoutingMode, SelectionPolicy: e.cfg.selectionPolicy(), WeeklyResetPriorityHours: e.cfg.WeeklyResetPriorityHours, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
 	e.mu.RLock()
 	s.ListError = e.listErr
+	s.ManualPriority = e.priorityViewLocked(now)
 	s.WarmupError = e.warmupError
 	s.TotalAccounts = len(e.states)
 	ids := make([]string, 0, len(e.states))
 	members := make(map[string]int)
 	for id, a := range e.states {
 		ids = append(ids, id)
-		if e.cfg.WarmupEnabled && a.Snapshot != nil && a.Snapshot.warmupAccountKey != "" {
+		if a.Snapshot != nil && a.Snapshot.warmupAccountKey != "" {
 			members[a.Snapshot.warmupAccountKey]++
 		}
 	}
@@ -77,6 +84,9 @@ func (e *engine) monitor() monitorSnapshot {
 		fresh := a.LastError == "" && a.Snapshot != nil && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))
 		idle := fresh && !a.WarmupWindow.idleSince.IsZero()
 		status := a.WarmupStatus
+		if status == "cpa_unavailable" && a.warmupCheckFailures < warmupCheckWarningThreshold {
+			status = ""
+		}
 		if idle && e.cfg.WarmupEnabled && status == "" && !a.Snapshot.confirmedFree() {
 			status = "awaiting_idle"
 			if e.warmupError != "" {
@@ -87,7 +97,25 @@ func (e *engine) monitor() monitorSnapshot {
 			(a.Snapshot.warmupAccountKey == "" || idle && members[a.Snapshot.warmupAccountKey] > 1) {
 			status = warmupIdentityUnclear
 		}
-		s.Accounts = append(s.Accounts, monitorAccount{ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures, NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown", WarmupStatus: status, FiveHourIdle: idle,
+		var cooldownUntil *time.Time
+		if idle && status == "account_cooldown" {
+			if a.WarmupCooldown.After(now) {
+				cooldownUntil = &a.WarmupCooldown
+			} else {
+				status = "pending"
+			}
+		}
+		routingStatus, routingUntil := monitorRouting(a.RoutingStatus, a.RoutingUntil, now)
+		var priorityKey string
+		if s.ManualPriority != nil && a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] == 1 && e.canPrioritizeLocked(a, now) {
+			priorityKey = a.priorityKey
+		}
+		s.Accounts = append(s.Accounts, monitorAccount{
+			ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures,
+			NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown",
+			RoutingStatus: routingStatus, RoutingUntil: routingUntil,
+			WarmupStatus: status, WarmupCooldownUntil: cooldownUntil, FiveHourIdle: idle,
+			PriorityKey:    priorityKey,
 			CanCheckResets: e.resetProvider != nil && e.listErr == "" && a.Snapshot != nil && a.Snapshot.warmupAccountKey != ""})
 	}
 	e.mu.RUnlock()
@@ -125,6 +153,22 @@ func (e *engine) monitor() monitorSnapshot {
 		s.State = "failed"
 	}
 	return s
+}
+
+// CPA routing is independent of quota and optional warmup. An elapsed
+// deadline alone is not evidence that CPA can use the account again.
+func monitorRouting(status string, until, now time.Time) (string, *time.Time) {
+	switch status {
+	case "cooldown":
+		if until.After(now) {
+			return status, &until
+		}
+		return "checking", nil
+	case "checking", "trial_ready", "trial_running", "sign_in", "unavailable":
+		return status, nil
+	default:
+		return "", nil
+	}
 }
 
 // Only accept a bounded, plain mailbox from CPA's roster. Never expose the
@@ -186,6 +230,9 @@ func monitorQuota(source *quotaSnapshot) (*quotaSnapshot, int) {
 
 func (p *pluginRuntime) management(req pluginapi.ManagementRequest) pluginapi.ManagementResponse {
 	headers := http.Header{"Cache-Control": {"no-store"}, "X-Content-Type-Options": {"nosniff"}, "Referrer-Policy": {"no-referrer"}}
+	if req.Path == manualPriorityPath {
+		return p.priorityManagement(req, headers)
+	}
 	if req.Path == resetCreditsPath {
 		return p.resetManagement(req, headers)
 	}

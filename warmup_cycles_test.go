@@ -20,12 +20,8 @@ func TestWarmupTwoCyclesAcrossReloadAndDelayedEligibility(t *testing.T) {
 			io.WriteString(w, `{"files":[{"name":"a.json","auth_index":"a","provider":"codex","account_type":"oauth","disabled":false,"unavailable":false,"runtime_only":false,"status":"active","cooldowns":[]}]}`)
 		case warmupAuthFiles + "/models":
 			io.WriteString(w, `{"models":[{"id":"gpt-test"}]}`)
-		case warmupInFlight:
-			if busy.Load() != 0 {
-				io.WriteString(w, `{"in_flight":1}`)
-			} else {
-				io.WriteString(w, `{"in_flight":0}`)
-			}
+		case warmupPriorityPath:
+			testWarmupHandoff(t, w, r, busy.Load() != 0)
 		case "/probe":
 			calls.Add(1)
 			io.WriteString(w, "data: {\"type\":\"response.completed\"}\n\n")
@@ -69,15 +65,15 @@ func TestWarmupTwoCyclesAcrossReloadAndDelayedEligibility(t *testing.T) {
 	idle := func(at time.Time, weekly float64) { observe(at, at.Add(warmupWindow), 0, weekly) }
 	candidate := func(want time.Time) warmupCandidate {
 		t.Helper()
-		all := e.warmupCandidates()
-		if len(all) != 1 || !all[0].cycle.Equal(want) || !all[0].anchored || all[0].recovery {
+		all := w.candidates(e)
+		if len(all) != 1 || !all[0].cycle.Equal(want) || all[0].retry {
 			t.Fatalf("expected confirmed five-hour deadline %s; got %+v", want, all)
 		}
 		return all[0]
 	}
 	assertNone := func() {
 		t.Helper()
-		if all := e.warmupCandidates(); len(all) != 0 {
+		if all := w.candidates(e); len(all) != 0 {
 			t.Fatalf("unexpected warmup %+v", all)
 		}
 	}
@@ -92,7 +88,7 @@ func TestWarmupTwoCyclesAcrossReloadAndDelayedEligibility(t *testing.T) {
 	if _, ok := w.process(context.Background(), e, c); !ok || calls.Load() != 0 || e.states[c.id].WarmupStatus != "traffic_in_flight" {
 		t.Fatal("active request was not given priority")
 	}
-	if entries, err := w.ledger.read(); err != nil || len(entries) != 0 {
+	if entries, err := w.ledger.read(); err != nil || len(entries) != 1 || entries[warmupMemberKey("synthetic-account", "test-user")].Claim != 0 {
 		t.Fatal("busy check consumed the cycle")
 	}
 	busy.Store(0)
@@ -121,36 +117,8 @@ func TestWarmupTwoCyclesAcrossReloadAndDelayedEligibility(t *testing.T) {
 	open()
 	idle(second.Add(70*time.Minute), 0)
 	idle(now.Add(time.Minute), 0)
-	if _, ok := w.process(context.Background(), e, candidate(second)); !ok || calls.Load() != 2 {
+	assertNone()
+	if calls.Load() != 2 {
 		t.Fatal("replayed second cycle after reload")
-	}
-}
-
-func TestWarmupLegacyCatchUpIsDurableAndRequiresOldClaim(t *testing.T) {
-	dir := provisionWarmupState(t)
-	l, err := openWarmupLedger(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	start := time.Unix(2_000_000_000, 0)
-	key := warmupMemberKey("legacy", "test-user")
-	if ok, err := l.claim(key, start, start, false); !ok || err != nil {
-		t.Fatalf("seed: %v %v", ok, err)
-	}
-	if ok, err := l.markCatchUp(key, start.Add(warmupWindow)); ok || err != nil {
-		t.Fatalf("recent claim: %v %v", ok, err)
-	}
-	at := start.Add(warmupCatchUpAge)
-	if ok, err := l.markCatchUp(key, at); !ok || err != nil {
-		t.Fatalf("catch-up: %v %v", ok, err)
-	}
-	l.close() // Crash before sending: do not reclaim on restart.
-	l, err = openWarmupLedger(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.close()
-	if ok, err := l.markCatchUp(key, at.Add(24*time.Hour)); ok || err != nil {
-		t.Fatalf("reclaimed catch-up: %v %v", ok, err)
 	}
 }
