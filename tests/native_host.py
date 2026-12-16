@@ -66,6 +66,11 @@ def main():
                 remaining=subprocess.check_output(['security','find-certificate','-a','-Z',keychain],text=True,timeout=30)
                 assert fingerprint not in remaining,'Temporary CA still present'
                 print('PASS temporary system CA removed',flush=True)
+        class Server(http.server.ThreadingHTTPServer):
+            # Windows refuses connections beyond the default backlog of 5
+            # during the 24-request burst; that is a fixture failure, not routing.
+            request_queue_size=128
+            daemon_threads=True
         class Fixture(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_):pass
             def answer(self,code,value,content='application/json'):
@@ -80,7 +85,7 @@ def main():
                 response={'id':'resp_fixture','object':'response','status':'completed','model':MODEL,'output':[{'id':'msg_fixture','type':'message','role':'assistant','status':'completed','content':[{'type':'output_text','text':id,'annotations':[]}]}],'usage':{'input_tokens':1,'output_tokens':1,'total_tokens':2}}
                 events=[{'type':'response.created','response':dict(response,status='in_progress',output=[])},{'type':'response.output_text.delta','output_index':0,'content_index':0,'delta':id},{'type':'response.completed','response':response}]
                 self.answer(200,''.join('data: '+json.dumps(e)+'\n\n' for e in events).encode(),'text/event-stream')
-        fixture=http.server.ThreadingHTTPServer(('127.0.0.1',0),Fixture);ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key);fixture.socket=ctx.wrap_socket(fixture.socket,server_side=True)
+        fixture=Server(('127.0.0.1',0),Fixture);ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER);ctx.load_cert_chain(cert,key);fixture.socket=ctx.wrap_socket(fixture.socket,server_side=True)
         class Proxy(http.server.BaseHTTPRequestHandler):
             def log_message(self,*_):pass
             def do_CONNECT(self):
@@ -95,7 +100,7 @@ def main():
                                 if not raw:return
                                 (upstream if src is self.connection else self.connection).sendall(raw)
                             except (ConnectionResetError,BrokenPipeError):return
-        proxy=http.server.ThreadingHTTPServer(('127.0.0.1',0),Proxy)
+        proxy=Server(('127.0.0.1',0),Proxy)
         for server in (fixture,proxy):threading.Thread(target=server.serve_forever,daemon=True).start();servers.append(server)
         auths=root/'auths';plugins=root/'plugins';auths.mkdir();plugins.mkdir()
         archive_bytes=Path(a.archive).read_bytes()
@@ -114,7 +119,7 @@ def main():
                     body=json.dumps({'schema_version':2,'plugins':[{'id':'quota-first-router','name':'Quota First Router','description':'Local synthetic installation acceptance','author':'test','version':version,'repository':'https://github.com/kazimshah39/quota-first-router','install':{'type':'direct','artifacts':[{'goos':goos,'goarch':arch,'url':f'http://127.0.0.1:{self.server.server_port}/plugin.zip','sha256':hashlib.sha256(archive_bytes).hexdigest()}]}}]}).encode()
                 else:self.send_error(404);return
                 self.send_response(200);self.send_header('Content-Type','application/octet-stream' if self.path.endswith('.zip') else 'application/json');self.send_header('Content-Length',str(len(body)));self.end_headers();self.wfile.write(body)
-        store=http.server.ThreadingHTTPServer(('127.0.0.1',0),Store);threading.Thread(target=store.serve_forever,daemon=True).start();servers.append(store)
+        store=Server(('127.0.0.1',0),Store);threading.Thread(target=store.serve_forever,daemon=True).start();servers.append(store)
         source=f'http://127.0.0.1:{store.server_port}/registry.json'
         for id,(priority,_) in accounts.items():(auths/(id+'.json')).write_text(json.dumps({'type':'codex','access_token':'synthetic-'+id,'account_id':id,'email':id+'@example.invalid','expired':'2099-01-01T00:00:00Z','priority':priority,'disabled':False,'proxy_url':'http://127.0.0.1:'+str(proxy.server_port)}))
         with socket.socket() as sock:sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
