@@ -1,8 +1,11 @@
 # Release status
 
-## v0.2.3 — prepared
+## v0.2.3 — published, six native targets and official store verified
 
-- [Release notes](releases/0.2.3.md): Earliest reset routing, Manual priority, early refill recovery, simplified warmup and a compact tiered monitor. Publication evidence will be recorded after the immutable release passes verification.
+- [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.2.3) and [release notes](releases/0.2.3.md). The release adds Earliest reset routing, Manual priority, early refill recovery, simplified warmup and a compact tiered monitor with reset countdowns under the bars.
+- [Exact-source CI](https://github.com/kazimshah39/quota-first-router/actions/runs/49837368427) passed for source `b06ed28`, including all six native targets on stock CPA 8.1.0. [Publication](https://github.com/kazimshah39/quota-first-router/actions/runs/49956868210) passed. All six public ZIPs and `checksums.txt` matched the verified CI assets byte for byte.
+- Disposable stock CPA 8.1.0 discovered and installed v0.2.3 from the official store, verified the defaults and updated monitor, and passed disable and reinstall. The installed Linux amd64 library matched the public package.
+- Separate Linux amd64 tests on the [matched CPA 8.1.13 build](../host/README.md) passed Manual priority, early refill recovery, warmup handoff and reset-credit redemption using synthetic accounts. Publication did not change the live preview or its settings.
 
 ## v0.2.2 — published, six native targets and official store verified
 
