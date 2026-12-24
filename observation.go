@@ -65,6 +65,7 @@ func safeLabel(value string) string {
 }
 func boundedDecision(d decision) (decision, int) {
 	out := d
+	out.Comparison = d.Comparison.copy()
 	out.AuthID = safeLabel(d.AuthID)
 	out.Reason = safeLabel(d.Reason)
 	out.Excluded = nil
@@ -131,6 +132,7 @@ func (o *observation) snapshot() observationSnapshot {
 	s := observationSnapshot{Started: o.started, Epoch: o.epoch, DecisionEvictions: o.decisionEvictions, IncidentEvictions: o.incidentEvictions, Truncations: o.truncations, Decisions: []decisionRecord{}, Incidents: []incidentRecord{}}
 	for i := 0; i < o.decisionCount; i++ {
 		r := o.decisions[(o.decisionNext-1-i+historyCapacity)%historyCapacity]
+		r.Decision.Comparison = r.Decision.Comparison.copy()
 		r.Decision.Candidates = append([]candidateNote(nil), r.Decision.Candidates...)
 		r.Decision.Excluded = append([]string(nil), r.Decision.Excluded...)
 		s.Decisions = append(s.Decisions, r)

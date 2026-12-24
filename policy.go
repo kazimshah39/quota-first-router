@@ -8,19 +8,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func (c config) selectionPolicy() string {
-	if c.RoutingMode == earliestReset {
-		if c.WeeklyResetPriority {
-			return "near_weekly_reset_then_earliest_reset"
-		}
-		return earliestReset
-	}
-	if c.WeeklyResetPriority {
-		return "near_weekly_reset_then_tier_then_five_hour_reset"
-	}
-	return "tier_then_five_hour_reset"
-}
-
 type candidateNote struct {
 	ID          string     `json:"auth_id"`
 	Priority    int        `json:"priority"`
@@ -30,6 +17,8 @@ type candidateNote struct {
 }
 
 type decision struct {
+	switchBasis string
+	Comparison  *comparison     `json:"comparison,omitempty"`
 	AuthID      string          `json:"auth_id,omitempty"`
 	Priority    int             `json:"priority"`
 	Reason      string          `json:"reason"`
@@ -40,35 +29,60 @@ type decision struct {
 }
 
 type ranking struct {
-	maxAge, weekly time.Duration
-	flat           bool
-	preferred      string
+	startup           *startupRestrictions
+	model, previous   string
+	overloads         map[routeKey]time.Time
+	maxAge            time.Duration
+	preferred, recent string
+	plans             map[string]projection
+	busy              map[string]bool
+	pending           map[string]int
+	typical           float64
+	recovery          map[routeKey]capacityRecovery
 }
 
-// In flat mode a sliding idle horizon is not an expiring allowance.
-// A missing timestamp comes last in both modes. Input is sorted by ID
-// within each effective tier, so equal deadlines retain a stable winner.
-func (r ranking) sooner(a, b candidateNote, states map[string]accountState) bool {
-	if b.ID == "" {
-		return true
+type ranked struct {
+	note                      candidateNote
+	deadline, reset           time.Time
+	gain                      float64
+	estimate                  smartView
+	horizonMinutes            int
+	tight, recent, overloaded bool
+	recovering                bool
+	pending                   int
+}
+
+func (r ranking) rank(n candidateNote, state accountState, now time.Time, trial bool) ranked {
+	q := state.Snapshot
+	key := state.usageKey()
+	if key == "index:" {
+		key = "id:" + n.ID
 	}
-	if !r.flat && a.Priority != b.Priority {
-		return a.Priority > b.Priority
+	result := ranked{note: n, deadline: realReset(state), reset: realReset(state)}
+	if trial {
+		return result
 	}
-	if a.Reset == nil || b.Reset == nil {
-		return a.Reset != nil
+	result.recent = r.recent == key && state.LastError == "" && state.RoutingStatus == "" && !r.busy[key]
+	result.overloaded = now.Before(r.overloads[routeKey{key, r.model}])
+	if p, ok := r.plans[n.ID]; ok && p.snapshot == q && now.Before(p.until) && state.LastError == "" && state.RoutingStatus == "" && !r.busy[key] && state.learning.activity.Epoch != "" {
+		result.gain = p.gain
+		result.estimate = p.estimate
+		result.horizonMinutes = p.horizonMinutes
+		result.deadline = p.deadline
 	}
-	if r.flat {
-		idleA := !states[a.ID].WarmupWindow.idleSince.IsZero()
-		idleB := !states[b.ID].WarmupWindow.idleSince.IsZero()
-		if idleA != idleB {
-			return !idleA
+	count := max(r.pending[key], capacityActive(state, now, r.maxAge))
+	result.pending = count
+	if count > 0 {
+		for i, w := range []*quotaWindow{q.FiveHour, q.weeklyPriorityWindow} {
+			if w != nil && w.Utilization != nil && 100-*w.Utilization < float64(count+1)*state.learning.points(i, r.typical) {
+				result.tight = true
+			}
 		}
-		if idleA {
-			return false
-		}
 	}
-	return a.Reset.Before(*b.Reset)
+	if hold, ok := r.recovery[routeKey{key, r.model}]; ok {
+		result.recovering = hold.applies(state, count, r.typical, now)
+	}
+	return result
 }
 
 func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, now time.Time, r ranking) decision {
@@ -78,17 +92,14 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 	}
 	candidates := append([]pluginapi.SchedulerAuthCandidate(nil), req.Candidates...)
 	sort.Slice(candidates, func(i, j int) bool {
-		if !r.flat && candidates[i].Priority != candidates[j].Priority {
-			return candidates[i].Priority > candidates[j].Priority
-		}
 		return candidates[i].ID < candidates[j].ID
 	})
 	pinned, _ := req.Options.Metadata["pinned_auth_id"].(string)
-	var tierSet, unknown bool
-	var preferred, weeklyBest, best candidateNote
-	weeklyCutoff := now.Add(r.weekly)
+	var unknown bool
+	eligible := make([]ranked, 0, len(candidates))
+	preferred := -1
 	for _, c := range candidates {
-		if c.ID == "" {
+		if c.ID == "" || pinned != "" && c.ID != pinned {
 			continue
 		}
 		n := candidateNote{ID: c.ID, Priority: c.Priority}
@@ -101,13 +112,19 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 		}
 		state := states[c.ID]
 		s := state.Snapshot
+		member := c.Attributes["qfr_member"]
+		trial := c.Attributes["qfr_trial"] == "1"
 		n.Reason = "unknown"
+		if s == nil && r.startup != nil && pinned == "" && !trial {
+			if reason := r.startup.reason(c, now); reason != "" {
+				n.Reason = reason
+			}
+		}
 		if s != nil && state.Provider == "codex" {
 			identity := candidateIdentity(c)
-			member := c.Attributes["qfr_member"]
 			if identity != "" && identity != s.Identity || member != "" && (len(member) == 64 || s.warmupAccountKey != "") && member != s.warmupAccountKey {
 				n.Reason = "identity_changed"
-			} else if c.Attributes["qfr_trial"] == "1" && (member == "" || member != s.warmupAccountKey || state.LastError != "" || state.RoutingStatus != "trial_ready" || s.ambiguous) {
+			} else if trial && (member == "" || member != s.warmupAccountKey || state.LastError != "" || state.RoutingStatus != "trial_ready" || s.ambiguous) {
 				n.Reason = "unknown"
 			} else if s.confirmedFree() {
 				n.Reason = "free_plan_excluded"
@@ -129,49 +146,56 @@ func choose(req pluginapi.SchedulerPickRequest, states map[string]accountState, 
 			d.Excluded = append(d.Excluded, c.ID)
 			continue
 		}
-		if !tierSet {
-			d.Priority, tierSet = c.Priority, true
-		}
 		if n.Reason != "ready" {
-			if r.flat || c.Priority == d.Priority {
-				unknown = true
-			}
+			unknown = true
 			continue
 		}
 		// Only a normal offer of the exact observed member may override
 		// ranking. In particular, never promote a conditional refill trial.
-		if pinned == "" && c.ID == r.preferred && c.Attributes["qfr_trial"] != "1" && c.Attributes["qfr_member"] != "" && c.Attributes["qfr_member"] == s.warmupAccountKey {
-			preferred = n
+		if pinned == "" && c.ID == r.preferred && !trial && member != "" && member == s.warmupAccountKey {
+			preferred = len(eligible)
 		}
-		if r.weekly > 0 && n.WeeklyReset != nil && n.WeeklyReset.After(now) && !n.WeeklyReset.After(weeklyCutoff) &&
-			(weeklyBest.ID == "" || n.WeeklyReset.Before(*weeklyBest.WeeklyReset) || n.WeeklyReset.Equal(*weeklyBest.WeeklyReset) && r.sooner(n, weeklyBest, states)) {
-			weeklyBest = n
-		}
-		if (r.flat || c.Priority == d.Priority) && r.sooner(n, best, states) {
-			best = n
-		}
+		eligible = append(eligible, r.rank(n, state, now, trial))
 	}
-	switch {
-	case preferred.ID != "":
-		best, d.Reason = preferred, "manual_priority"
-	case weeklyBest.ID != "":
-		best, d.Reason, d.WeeklyReset = weeklyBest, "near_weekly_reset", weeklyBest.WeeklyReset
-	case !tierSet:
+	if len(eligible) == 0 {
 		d.Reason = "no_usable_quota"
+		if unknown {
+			d.Reason = "quota_unknown_delegate"
+		}
 		return d
-	case !r.flat && unknown:
-		d.Reason = "tier_quota_unknown_delegate"
-		return d
-	case best.ID == "":
-		d.Reason = "quota_unknown_delegate"
-		return d
-	case best.Reset == nil:
-		d.Reason = "usable_unknown_reset"
-	case r.flat:
-		d.Reason = earliestReset
-	default:
-		d.Reason = "earliest_five_hour_reset"
 	}
-	d.AuthID, d.Priority, d.Reset = best.ID, best.Priority, best.Reset
+	best, comparison := selectRank(eligible, now, preferred, pinned != "", states)
+	d.Comparison = comparison
+	if r.previous != "" && r.previous != best.note.ID && preferred < 0 && pinned == "" {
+		for _, x := range eligible {
+			if x.note.ID == r.previous {
+				_, d.switchBasis = newFinalists(eligible, now, -1).better(best, x)
+				break
+			}
+		}
+	}
+	switch d.Comparison.Basis {
+	case "manual":
+		d.Reason = "manual_priority"
+	case "overload":
+		d.Reason = "smart_overload"
+	case "outside":
+		d.Reason = "smart_outside"
+	case "capacity":
+		d.Reason = "smart_capacity"
+	case "recovery":
+		d.Reason = "smart_recovery"
+	case "stable":
+		d.Reason = "smart_stable"
+	case "gain":
+		d.Reason = "smart_forecast"
+	default:
+		d.Reason = "smart_reset"
+		if d.Comparison.Basis != "pin" && best.estimate.Exhaustion != nil && best.deadline.Equal(*best.estimate.Exhaustion) {
+			d.Reason = "smart_forecast"
+		}
+	}
+	pick := best.note
+	d.AuthID, d.Priority, d.Reset, d.WeeklyReset = pick.ID, pick.Priority, pick.Reset, pick.WeeklyReset
 	return d
 }

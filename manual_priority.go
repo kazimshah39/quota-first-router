@@ -52,6 +52,10 @@ type manualPriority struct {
 	// Readers use only these fields, protected by engine.mu.
 	revision string
 	choice   priorityChoice
+	// Protected by writer. Only a restored choice gets startup grace.
+	restored bool
+	seen     bool
+	graceEnd time.Time
 }
 
 func (e *engine) openPriority() {
@@ -77,6 +81,7 @@ func (e *engine) openPriority() {
 	}
 	p := &e.manual
 	p.root, p.lock = root, lock
+	p.restored, p.seen, p.graceEnd = false, false, time.Time{}
 	if _, err := root.Lstat(priorityFile); !errors.Is(err, os.ErrNotExist) {
 		f, err := openWarmupRegular(root, priorityFile)
 		if err != nil {
@@ -92,6 +97,7 @@ func (e *engine) openPriority() {
 			return
 		}
 		p.choice = c
+		p.restored, p.seen, p.graceEnd = c.ID != "", false, time.Time{}
 		// If a whole allowance could have passed while offline, there is no
 		// proof that an unbound timer still belongs to the original choice.
 		if c.ID != "" && c.Until.IsZero() && e.now().Sub(c.Since) >= warmupWindow {
@@ -133,6 +139,7 @@ func (e *engine) savePriority(c priorityChoice, automatic bool) bool {
 		e.observations.incident("", "priority", "priority_write_failed", e.now())
 	}
 	p.choice, p.revision = c, revision
+	p.restored, p.seen, p.graceEnd = false, false, time.Time{}
 	e.mu.Unlock()
 	return ok
 }
@@ -228,12 +235,37 @@ func (e *engine) priorityViewLocked(now time.Time) *priorityView {
 	return v
 }
 
+// A successful roster can initially be empty or incomplete while CPA starts.
+// A definite disabled entry or changed index is not an incomplete roster.
+func (e *engine) reconcilePriorityRoster(entries []pluginapi.HostAuthFileEntry) {
+	p := &e.manual
+	p.writer.Lock()
+	defer p.writer.Unlock()
+	if p.restored && p.graceEnd.IsZero() {
+		p.graceEnd = e.now().Add(2 * time.Minute)
+	}
+	definite := false
+	for _, entry := range entries {
+		if entry.ID == p.choice.ID && entry.ID != "" &&
+			(entry.Disabled || entry.Status == "disabled" || entry.AuthIndex != "" && entry.AuthIndex != p.choice.Index) {
+			definite = true
+			break
+		}
+	}
+	e.reconcilePriorityLocked("", definite)
+}
+
 // A roster pass can remove a credential. Only a fresh quota observation can
 // bind an idle window or prove it was replaced. Transport errors just pause.
 func (e *engine) reconcilePriority(id string) {
 	p := &e.manual
 	p.writer.Lock()
 	defer p.writer.Unlock()
+	e.reconcilePriorityLocked(id, false)
+}
+
+func (e *engine) reconcilePriorityLocked(id string, definite bool) {
+	p := &e.manual
 	c := p.choice
 	if c.ID == "" || id != "" && id != c.ID {
 		return
@@ -244,7 +276,10 @@ func (e *engine) reconcilePriority(id string) {
 	now := e.now()
 	q := s.Snapshot
 	switch {
-	case !ok || s.Index != c.Index || c.expired(now) || s.RoutingStatus == "sign_in" || s.LastError == "quota_http_401" || s.RoutingStatus == "trial_ready" || s.RoutingStatus == "trial_running":
+	case c.expired(now) || definite:
+	case !ok && p.restored && !p.seen && (p.graceEnd.IsZero() || now.Before(p.graceEnd)):
+		return
+	case !ok || s.Index != c.Index || s.RoutingStatus == "sign_in" || s.LastError == "quota_http_401" || s.RoutingStatus == "trial_ready" || s.RoutingStatus == "trial_running":
 	case q == nil || s.LastError != "" || !warmupFresh(*q, now, e.cfg.MaxAge):
 		return
 	case q.warmupAccountKey != c.Member || q.confirmedFree() || q.availability("", now, e.cfg.MaxAge) == "exhausted":
@@ -255,7 +290,11 @@ func (e *engine) reconcilePriority(id string) {
 		if c.Until.IsZero() && !s.WarmupWindow.idleSince.IsZero() && s.WarmupWindow.idleSince.Sub(c.Since) >= warmupWindow {
 			break
 		}
-		if !known || warmupClose(end.Sub(c.Until), warmupResetJitter) {
+		if !known {
+			return
+		}
+		if warmupClose(end.Sub(c.Until), warmupResetJitter) {
+			p.seen = true
 			return
 		}
 		if c.Until.IsZero() && !end.IsZero() && end.Add(-warmupWindow).After(c.Since.Add(-warmupIdleSlack)) {

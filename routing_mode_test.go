@@ -1,57 +1,127 @@
 package main
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
 
-func TestRoutingModes(t *testing.T) {
-	cfg, err := decodeConfig(nil)
-	if err != nil || cfg.RoutingMode != tierPriority {
-		t.Fatalf("default: %v %v", cfg.RoutingMode, err)
-	}
-	for _, bad := range []string{"all", "tier", "true", "''"} {
-		if _, err := decodeConfig([]byte("routing_mode: " + bad)); err == nil {
-			t.Fatal("accepted", bad)
+func TestSmartRoutingIgnoresLegacySettings(t *testing.T) {
+	for _, raw := range []string{
+		"",
+		"routing_mode: tier_priority\nweekly_reset_priority: true\nweekly_reset_priority_hours: 48",
+		"routing_mode: earliest_reset\nweekly_reset_priority: false",
+	} {
+		cfg, err := decodeConfig([]byte(raw))
+		if err != nil {
+			t.Fatal(raw, err)
+		}
+		e := newEngine(nil, nil, cfg)
+		e.now = func() time.Time { return testNow }
+		e.states = map[string]accountState{"a": readyState(20, 50), "b": readyState(20, 10), "d": readyState(15, 90)}
+		q := e.states["a"].Snapshot
+		q.Weekly.ResetsAt = ptrTime(testNow.Add(time.Hour))
+		q.weeklyPriorityWindow = &q.Weekly
+		if got := e.pick(fixtureRequest()); !got.Handled || got.AuthID != "d" || e.last.Reason != "smart_reset" {
+			t.Fatalf("settings %q: %+v", raw, e.last)
 		}
 	}
-	cfg, err = decodeConfig([]byte("routing_mode: earliest_reset\nweekly_reset_priority: true"))
-	if err != nil || cfg.selectionPolicy() != "near_weekly_reset_then_earliest_reset" {
-		t.Fatal(cfg, err)
+}
+
+func TestSmartRoutingRespectsHostPin(t *testing.T) {
+	r := fixtureRequest()
+	r.Options.Metadata = map[string]any{"pinned_auth_id": "d"}
+	states := map[string]accountState{"a": readyState(10, 20), "b": readyState(20, 10), "d": readyState(90, 30)}
+	if d := choose(r, states, testNow, ranking{maxAge: time.Minute}); d.AuthID != "d" {
+		t.Fatalf("picked around an explicit pin: %+v", d)
+	}
+}
+
+func TestSmartForecastRequiresCurrentEvidence(t *testing.T) {
+	r := fixtureRequest()
+	s := map[string]accountState{"a": readyState(10, 20), "b": readyState(20, 10), "d": readyState(90, 30)}
+	d := s["d"]
+	d.Index = "index-d"
+	d.learning.activity.Epoch = "fixture"
+	s["d"] = d
+	plan := projection{snapshot: d.Snapshot, deadline: *d.Snapshot.FiveHour.ResetsAt, gain: 2, until: testNow.Add(time.Minute)}
+	for _, tt := range []struct {
+		name         string
+		change       func(*projection)
+		want, reason string
+	}{
+		{"current", nil, "d", "smart_forecast"},
+		{"expired", func(p *projection) { p.until = testNow }, "a", "smart_reset"},
+		{"superseded snapshot", func(p *projection) { p.snapshot = readyState(90, 30).Snapshot }, "a", "smart_reset"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := plan
+			if tt.change != nil {
+				tt.change(&p)
+			}
+			got := choose(r, s, testNow, ranking{maxAge: time.Minute, plans: map[string]projection{"d": p}})
+			if got.AuthID != tt.want || got.Reason != tt.reason {
+				t.Fatalf("got %+v; want %q (%s)", got, tt.want, tt.reason)
+			}
+		})
+	}
+}
+
+func TestSmartReservationsRequireSelectionID(t *testing.T) {
+	cfg, err := decodeConfig(nil)
+	if err != nil {
+		t.Fatal(err)
 	}
 	e := newEngine(nil, nil, cfg)
 	e.now = func() time.Time { return testNow }
-	r := fixtureRequest()
-	r.Candidates[0].Priority = -5
-	s := map[string]accountState{"a": readyState(20, 99), "b": readyState(20, 1), "d": readyState(15, 99)}
-	e.states = s
-	want := func(id, reason string) {
-		t.Helper()
-		if got := e.pick(r); got.AuthID != id || e.last.Reason != reason {
-			t.Fatalf("want %q %q, got %+v", id, reason, e.last)
+	e.states = map[string]accountState{"a": readyState(10, 99.99), "b": readyState(20, 10), "d": readyState(30, 100)}
+	for id, state := range e.states {
+		state.Index = "index-" + id
+		e.states[id] = state
+	}
+	// A real selection ID on an unhandled pick must not reserve anything.
+	unknown := fixtureRequest()
+	unknown.Candidates = unknown.Candidates[:1]
+	unknown.Candidates[0].ID = "unknown"
+	unknown.Options.Metadata = map[string]any{pluginapi.SelectionIDMetadataKey: "123e4567-e89b-42d3-a456-123456789000"}
+	if got := e.pick(unknown); got.Handled || got.AuthID != "" {
+		t.Fatalf("handled unknown quota: %+v", got)
+	}
+	// Repeated picks without a selection ID must not consume the last headroom.
+	for range 8 {
+		if got := e.pick(fixtureRequest()); !got.Handled || got.AuthID != "a" {
+			t.Fatalf("pick without selection ID reserved quota: %+v", got)
 		}
 	}
-	want("d", earliestReset)
-	s["d"].Snapshot.FiveHour.Utilization = ptrFloat(100)
-	want("a", earliestReset) // lower priority, less left, same time as B
-	for _, id := range []string{"b", "a"} {
-		q := s[id].Snapshot
-		q.Weekly.ResetsAt = ptrTime(testNow.Add(time.Hour))
-		q.weeklyPriorityWindow = &q.Weekly
+	if len(e.usage.pending) != 0 {
+		t.Fatal("unhandled or unidentified picks reserved quota")
 	}
-	want("a", "near_weekly_reset")
-	s["a"].Snapshot.FiveHour.ResetsAt = ptrTime(testNow.Add(30 * time.Minute))
-	want("b", "near_weekly_reset")
-	e.cfg.WeeklyResetPriority = false
-	b := s["b"]
-	b.WarmupWindow.idleSince = testNow.Add(-time.Minute)
-	b.Snapshot.FiveHour.Utilization = ptrFloat(0)
-	s["b"] = b
-	want("a", earliestReset)
-	s["a"].Snapshot.FiveHour.ResetsAt = nil
-	want("b", earliestReset)
-	delete(s, "b")
-	want("a", "usable_unknown_reset")
-	delete(s, "a")
-	want("", "quota_unknown_delegate")
+	const n = 16
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	results := make(chan pluginapi.SchedulerPickResponse, n)
+	for i := range n {
+		wg.Go(func() {
+			r := fixtureRequest()
+			r.Options.Metadata = map[string]any{pluginapi.SelectionIDMetadataKey: fmt.Sprintf("123e4567-e89b-42d3-a456-%012d", i)}
+			<-start
+			results <- e.pick(r)
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	counts := map[string]int{}
+	for got := range results {
+		if !got.Handled {
+			t.Fatalf("delegated despite available quota: %+v", got)
+		}
+		counts[got.AuthID]++
+	}
+	if counts["a"] != 1 || counts["b"] != n-1 || len(e.usage.pending) != n {
+		t.Fatalf("unexpected concurrent picks: %v, reservations: %d", counts, len(e.usage.pending))
+	}
 }

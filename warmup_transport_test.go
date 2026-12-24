@@ -124,17 +124,17 @@ func TestWarmupTransportExactPinAndCancellation(t *testing.T) {
 	defer p.client.CloseIdleConnections()
 	p.endpoint = upstream.URL + "/probe"
 	cred := credential{AccessToken: "test-oauth", AccountID: "test-account"}
-	if got := p.send(ctx, cred, "gpt-test"); got != "sent" {
+	if got, sent := p.send(ctx, cred, "gpt-test"); got != "sent" || !sent {
 		t.Fatalf("probe result: %s", got)
 	}
 	mode.Store(1)
-	if got := p.send(ctx, cred, "gpt-test"); got != "unknown" {
+	if got, sent := p.send(ctx, cred, "gpt-test"); got != "unknown" || !sent {
 		t.Fatalf("redirect result: %s", got)
 	}
 	mode.Store(2)
 	deadline, stop := context.WithTimeout(ctx, 25*time.Millisecond)
 	defer stop()
-	if got := p.send(deadline, cred, "gpt-test"); got != "unknown" {
+	if got, sent := p.send(deadline, cred, "gpt-test"); got != "unknown" || !sent {
 		t.Fatalf("timeout result: %s", got)
 	}
 	select {

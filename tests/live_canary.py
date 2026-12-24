@@ -21,6 +21,29 @@ PLUGIN = 'quota-first-router'
 BASE = '/v0/management/plugins/' + PLUGIN
 
 
+def check_smart_pick(proposal, monitor):
+    assert monitor['routing_mode'] == monitor['selection_policy'] == 'smart'
+    ready = [c for c in proposal['candidates'] if c['reason'] == 'ready']
+    chosen = proposal['auth_id']
+    assert any(c['auth_id'] == chosen for c in ready), 'Selected account was not eligible'
+    reason = proposal['reason']
+    if reason != 'smart_reset':
+        # A forecast or a manual choice cannot be reconstructed from reset times.
+        assert reason in ('manual_priority', 'smart_forecast', 'smart_capacity', 'smart_stable', 'smart_outside'), reason
+        return
+    rows = {row['id']: row for row in monitor['accounts']}
+
+    def order(candidate):
+        auth_id = candidate['auth_id']
+        resets = [candidate.get('weekly_reset')]
+        if not rows[auth_id].get('five_hour_idle'):
+            resets.append(candidate.get('five_hour_reset'))
+        deadline = min((dt.datetime.fromisoformat(value.replace('Z', '+00:00')) for value in resets if value), default=None)
+        return deadline is None, deadline, auth_id
+
+    assert chosen == min(ready, key=order)['auth_id'], 'Independent smart reset order check failed'
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--execute-authorized-canary', action='store_true', required=True)
@@ -118,6 +141,7 @@ def main():
             s = status()
             return s if s.get('accounts') and all(a.get('quota') for a in s['accounts'].values()) else None
         s = wait(ready, 'enabled quota discovery', 150)
+        assert s['routing_mode'] == s['selection_policy'] == 'smart'
         report['quota_observations'] = s['accounts']
         active = inference('active')
         s = status()
@@ -125,13 +149,7 @@ def main():
         chosen = active['proposal'].get('auth_id')
         assert chosen and active['actual_auth_index'] == s['accounts'][chosen]['auth_index'], 'Actual account differs from plugin proposal'
         assert s['routed'] > 0, 'Active plugin did not route'
-        # Independent ordering check against the offered candidate observations.
-        candidates = active['proposal']['candidates']
-        eligible = [c for c in candidates if c['reason'] == 'ready']
-        top = max(c['priority'] for c in eligible)
-        ranked = sorted((c for c in eligible if c['priority'] == top),
-                        key=lambda c: (c.get('five_hour_reset') is None, c.get('five_hour_reset') or '', c['auth_id']))
-        assert chosen == ranked[0]['auth_id'], 'Independent reset order check failed'
+        check_smart_pick(active['proposal'], api(BASE + '/monitor'))
         report['requests'].append(active)
     finally:
         if touched:
@@ -152,7 +170,7 @@ def main():
     assert report['priorities_and_enabled_preserved'], 'Routing fields changed'
     assert 'rollback_request_error' not in report, 'Rollback request failed'
     print('PASS enable/disable live canary; report:', backup / 'report.json')
-    print('Plugin remains installed but disabled; account tiers unchanged.')
+    print('Plugin remains installed but disabled; account priorities unchanged.')
 
 
 if __name__ == '__main__':

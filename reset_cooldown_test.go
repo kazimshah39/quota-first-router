@@ -6,6 +6,43 @@ import (
 	"time"
 )
 
+func TestDelayedResetChecks(t *testing.T) {
+	pending := func() accountState {
+		s := readyState(90, 100)
+		s.Snapshot.warmupAccountKey, s.Snapshot.tokenDigest = "member", "digest"
+		s.Snapshot.ReadAt = testNow.Add(time.Second)
+		s.resetConfirmation = &resetConfirmation{member: "member", digest: "digest", guard: "captured", redeemedAt: testNow}
+		return s
+	}
+	s := pending()
+	for _, delay := range []time.Duration{3, 7, 15, 25, 60} {
+		now := s.Snapshot.ReadAt
+		s.NextRefresh = now.Add(time.Minute)
+		s.followReset(now, time.Minute)
+		if s.NextRefresh.Sub(now) != delay*time.Second || (s.resetConfirmation != nil) != (delay != 60) {
+			t.Fatalf("expected %ds, got %v (pending %v)", delay, s.NextRefresh.Sub(now), s.resetConfirmation != nil)
+		}
+		s.Snapshot.ReadAt = s.NextRefresh
+	}
+	for name, change := range map[string]func(*accountState){
+		"restored":   func(s *accountState) { s.Snapshot.FiveHour.Utilization = ptrFloat(0) },
+		"backoff":    func(s *accountState) { s.LastError = "quota_http_429" },
+		"member":     func(s *accountState) { s.Snapshot.warmupAccountKey = "new" },
+		"credential": func(s *accountState) { s.Snapshot.tokenDigest = "new" },
+		"late":       func(s *accountState) { s.Snapshot.ReadAt = testNow.Add(59 * time.Second) },
+		"old":        func(s *accountState) { s.Snapshot.ReadAt = testNow },
+	} {
+		s := pending()
+		change(&s)
+		next := testNow.Add(3 * time.Minute)
+		s.NextRefresh = next
+		s.followReset(s.Snapshot.ReadAt, time.Minute)
+		if s.resetConfirmation != nil || !s.NextRefresh.Equal(next) {
+			t.Errorf("%s retained a guard or changed normal refresh", name)
+		}
+	}
+}
+
 func TestAmbiguousWindowNeverHidesExhaustion(t *testing.T) {
 	now := time.Now()
 	for _, seconds := range []int{18000, 604800} {

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 )
@@ -63,18 +62,12 @@ func (p *pluginRuntime) logPick(callbackID string, req pluginapi.SchedulerPickRe
 func (p *pluginRuntime) logUsage(raw []byte) {
 	// Inspect structured quota failures in memory only. Never log or store
 	// upstream bodies, headers or client keys.
-	var record struct {
-		Provider, TraceID, SelectionID, RequestID, AuthID, AuthIndex, Model string
-		RequestedAt                                                         time.Time
-		Stream, Failed                                                      bool
-		TTFT, Latency                                                       time.Duration
-		Failure                                                             struct {
-			StatusCode int
-			Body       string
-		}
-	}
+	var record pluginapi.UsageRecord
 	if json.Unmarshal(raw, &record) != nil || record.Provider != "codex" || record.AuthID == "" {
 		return
+	}
+	if e := p.active.Load(); e != nil && record.Generate {
+		e.accountUsage(record)
 	}
 	if record.Failed && record.Failure.StatusCode == 429 {
 		if e := p.active.Load(); e != nil {

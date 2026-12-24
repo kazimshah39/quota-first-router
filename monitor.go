@@ -20,6 +20,7 @@ const resourcePath = "/v0/resource/plugins/" + pluginID + "/monitor"
 const monitorAccountLimit = 1000
 
 type monitorAccount struct {
+	Smart                 smartView      `json:"smart"`
 	ID                    string         `json:"id"`
 	Email                 string         `json:"email,omitempty"`
 	Priority              *int           `json:"priority,omitempty"`
@@ -37,36 +38,38 @@ type monitorAccount struct {
 	WarmupCooldownUntil   *time.Time     `json:"warmup_cooldown_until,omitempty"`
 	FiveHourIdle          bool           `json:"five_hour_idle,omitempty"`
 	PriorityKey           string         `json:"priority_key,omitempty"`
+	ResetChecking         bool           `json:"reset_checking,omitempty"`
 	CanCheckResets        bool           `json:"can_check_resets,omitempty"`
 }
 type monitorSnapshot struct {
-	RoutingMode              string              `json:"routing_mode"`
-	ManualPriority           *priorityView       `json:"manual_priority,omitempty"`
-	Version                  string              `json:"version"`
-	SelectionPolicy          string              `json:"selection_policy"`
-	WeeklyResetPriorityHours weeklyPriorityHours `json:"weekly_reset_priority_hours"`
-	ServerTime               time.Time           `json:"server_time"`
-	Mode                     string              `json:"mode"`
-	State                    string              `json:"state"`
-	MaxAgeSeconds            float64             `json:"max_age_seconds"`
-	PollInterval             string              `json:"poll_interval"`
-	ListError                string              `json:"list_error,omitempty"`
-	WorkerFailed             bool                `json:"worker_failed"`
-	WarmupError              string              `json:"warmup_error,omitempty"`
-	Accounts                 []monitorAccount    `json:"accounts"`
-	TotalAccounts            int                 `json:"total_accounts"`
-	AccountsTruncated        int                 `json:"accounts_truncated"`
-	FreshAccounts            int                 `json:"fresh_accounts"`
-	Picks                    uint64              `json:"picks"`
-	Routed                   uint64              `json:"routed"`
-	History                  observationSnapshot `json:"history"`
+	RoutingMode       string              `json:"routing_mode"`
+	ManualPriority    *priorityView       `json:"manual_priority,omitempty"`
+	Version           string              `json:"version"`
+	SelectionPolicy   string              `json:"selection_policy"`
+	Usage             usageTotals         `json:"usage"`
+	ServerTime        time.Time           `json:"server_time"`
+	Mode              string              `json:"mode"`
+	State             string              `json:"state"`
+	MaxAgeSeconds     float64             `json:"max_age_seconds"`
+	PollInterval      string              `json:"poll_interval"`
+	ListError         string              `json:"list_error,omitempty"`
+	WorkerFailed      bool                `json:"worker_failed"`
+	WarmupError       string              `json:"warmup_error,omitempty"`
+	Accounts          []monitorAccount    `json:"accounts"`
+	TotalAccounts     int                 `json:"total_accounts"`
+	AccountsTruncated int                 `json:"accounts_truncated"`
+	FreshAccounts     int                 `json:"fresh_accounts"`
+	Picks             uint64              `json:"picks"`
+	Routed            uint64              `json:"routed"`
+	History           observationSnapshot `json:"history"`
 }
 
 func (e *engine) monitor() monitorSnapshot {
 	now := e.now()
-	s := monitorSnapshot{Version: buildVersion, RoutingMode: e.cfg.RoutingMode, SelectionPolicy: e.cfg.selectionPolicy(), WeeklyResetPriorityHours: e.cfg.WeeklyResetPriorityHours, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
+	s := monitorSnapshot{Version: buildVersion, RoutingMode: smartMode, SelectionPolicy: smartMode, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
 	e.mu.RLock()
 	s.ListError = e.listErr
+	s.Usage = e.usage.totals
 	s.ManualPriority = e.priorityViewLocked(now)
 	s.WarmupError = e.warmupError
 	s.TotalAccounts = len(e.states)
@@ -79,11 +82,21 @@ func (e *engine) monitor() monitorSnapshot {
 		}
 	}
 	sort.Strings(ids)
+	reserved := e.usage.counts(now)
 	for _, id := range ids[:min(len(ids), monitorAccountLimit)] {
 		a := e.states[id]
 		fresh := a.LastError == "" && a.Snapshot != nil && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))
 		idle := fresh && !a.WarmupWindow.idleSince.IsZero()
 		status := a.WarmupStatus
+		// Keep the worker's evidence intact, but do not publish a quota-based
+		// attempt or timer result without a fresh successful quota read. CPA
+		// routing and account-check evidence remain independent of quota.
+		if !fresh {
+			switch status {
+			case "confirmed", "sent", "checking", "window_active", "refused", "not_confirmed":
+				status = ""
+			}
+		}
 		if status == "cpa_unavailable" && a.warmupCheckFailures < warmupCheckWarningThreshold {
 			status = ""
 		}
@@ -110,13 +123,19 @@ func (e *engine) monitor() monitorSnapshot {
 		if s.ManualPriority != nil && a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] == 1 && e.canPrioritizeLocked(a, now) {
 			priorityKey = a.priorityKey
 		}
+		view := a.view(now, e.cfg.MaxAge)
+		view.Reserved = reserved[a.usageKey()]
+		if a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] > 1 {
+			view = smartView{Status: "unavailable"}
+		}
 		s.Accounts = append(s.Accounts, monitorAccount{
-			ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures,
+			Smart: view, ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures,
 			NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown",
 			RoutingStatus: routingStatus, RoutingUntil: routingUntil,
 			WarmupStatus: status, WarmupCooldownUntil: cooldownUntil, FiveHourIdle: idle,
 			PriorityKey:    priorityKey,
-			CanCheckResets: e.resetProvider != nil && e.listErr == "" && a.Snapshot != nil && a.Snapshot.warmupAccountKey != ""})
+			ResetChecking:  a.resetConfirmation != nil,
+			CanCheckResets: a.resetConfirmation == nil && e.resetProvider != nil && e.listErr == "" && a.Snapshot != nil && a.Snapshot.warmupAccountKey != ""})
 	}
 	e.mu.RUnlock()
 	// Quota snapshots are immutable after publication by refreshQuota. Copy and
@@ -243,16 +262,19 @@ func (p *pluginRuntime) management(req pluginapi.ManagementRequest) pluginapi.Ma
 		if req.Path == path {
 			raw, _ := monitorFiles.ReadFile(file)
 			contentType := "text/html; charset=utf-8"
-			if file == "web/monitor.css" {
+			if strings.HasSuffix(file, ".css") {
 				contentType = "text/css; charset=utf-8"
 			}
-			if file == "web/monitor.js" {
+			if strings.HasSuffix(file, ".js") {
 				contentType = "text/javascript; charset=utf-8"
 			}
 			headers.Set("Content-Type", contentType)
 			headers.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'")
 			return pluginapi.ManagementResponse{StatusCode: 200, Headers: headers, Body: raw}
 		}
+	}
+	if req.Path == historyPath {
+		return p.historyManagement(req, headers)
 	}
 	if req.Path != statusPath && req.Path != monitorPath {
 		return pluginapi.ManagementResponse{StatusCode: 404, Headers: headers}

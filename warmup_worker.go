@@ -141,25 +141,44 @@ func (w *warmupWorker) process(ctx context.Context, e *engine, c warmupCandidate
 	if undo == nil {
 		return false, true
 	}
-	commit := "unavailable"
-	if probe.Err() == nil && e.warmupStillReady(c) {
-		commit, _ = w.cpa.handoff(probe, warmupHandoffRequest{Action: "commit", Grant: grant})
-	}
-	if commit != "ready" || probe.Err() != nil || !e.warmupStillReady(c) {
+	unsent := func() (bool, bool) {
 		finish()
-		// The provider transport was never called. Only this path may
-		// restore an unsent slot; a crash still leaves it consumed.
+		// Transport was never called. Restore the claim outside engine.mu.
 		if err := undo(); err != nil {
 			e.pauseWarmup()
 			return false, false
 		}
-		e.deferWarmup(c, "cpa_unavailable")
 		return false, true
 	}
-	attemptedAt := e.now()
-	outcome := w.probe.send(probe, cred, model)
-	stop()
-	finish() // Normal traffic does not wait for bookkeeping or quota confirmation.
+	if !e.prepareWarmupDispatch(probe, c, cred) {
+		return unsent()
+	}
+	outcome, sent, attemptedAt := func() (string, bool, time.Time) {
+		defer func() {
+			e.finishWarmupDispatch(c)
+			stop()
+			finish() // Release CPA before the rollback or later journal writes.
+		}()
+		if !e.warmupDispatchStillReady(probe, c, cred) {
+			return "", false, time.Time{}
+		}
+		if commit, _ := w.cpa.handoff(probe, warmupHandoffRequest{Action: "commit", Grant: grant}); commit != "ready" {
+			e.deferWarmup(c, "cpa_unavailable")
+			return "", false, time.Time{}
+		}
+		attemptedAt, ready := e.beginWarmupDispatch(probe, c, cred)
+		if !ready {
+			return "", false, time.Time{}
+		}
+		// A panic here skips the undo: it is not proof of an unsent request.
+		outcome, sent := w.probe.send(probe, cred, model)
+		return outcome, sent, attemptedAt
+	}()
+	if !sent && outcome != "refused" {
+		return unsent() // cancelled or blocked before transport
+	}
+	// Keep the journal claim for a local refusal, as before, so a persistent
+	// configuration error does not take a new CPA grant every minute.
 	if outcome == "unknown" {
 		outcome = "not_confirmed"
 		if !c.retry && ctx.Err() == nil {
@@ -239,7 +258,7 @@ func (w *warmupWorker) saveCycles(e *engine) error {
 func (w *warmupWorker) candidates(e *engine) []warmupCandidate {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	if e.listErr != "" || e.warmupError != "" {
+	if !e.cfg.WarmupEnabled || e.failed.Load() || e.listErr != "" || e.warmupError != "" {
 		return nil
 	}
 	now := e.now()
@@ -284,19 +303,19 @@ func (w *warmupWorker) stillReady(e *engine, c warmupCandidate) bool {
 func (e *engine) warmupStillReady(c warmupCandidate) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
+	_, ready := e.warmupReadyStateLocked(c, e.now())
+	return ready
+}
+
+func (e *engine) warmupReadyStateLocked(c warmupCandidate, now time.Time) (accountState, bool) {
 	s, ok := e.states[c.id]
-	now := e.now()
-	if !ok || e.listErr != "" || e.warmupError != "" || e.resetBusy[c.key] || s.Index != c.index || s.Stamp != c.stamp ||
+	if !ok || !e.cfg.WarmupEnabled || e.failed.Load() || e.listErr != "" || e.warmupError != "" || e.resetBusy[c.key] ||
+		s.resetConfirmation != nil || s.Index != c.index || s.Stamp != c.stamp ||
 		c.retry && !now.Before(c.expires) || !warmupAccountReady(s, now, e.cfg) || s.Snapshot.warmupAccountKey != c.key || !s.WarmupWindow.idlePairStart.Equal(c.first) ||
 		(!c.retry && !s.WarmupCycle.Equal(c.cycle)) {
-		return false
+		return s, false
 	}
-	for id, other := range e.states {
-		if id != c.id && other.Snapshot != nil && other.Snapshot.warmupAccountKey == c.key {
-			return false
-		}
-	}
-	return true
+	return s, e.uniquePriorityLocked(c.id, s)
 }
 
 func warmupAccountReady(s accountState, now time.Time, cfg config) bool {

@@ -36,7 +36,10 @@
         <button type="button" id="filter-all" aria-pressed="true" aria-controls="accounts">All</button>
         <button type="button" id="filter-available" aria-pressed="false" aria-controls="accounts">Available</button>
         <button type="button" id="filter-exhausted" aria-pressed="false" aria-controls="accounts">Exhausted</button>
+        <button type="button" id="filter-five-exhausted" aria-pressed="false" aria-controls="accounts">5h exhausted</button>
+        <button type="button" id="filter-weekly-exhausted" aria-pressed="false" aria-controls="accounts">Weekly exhausted</button>
         <button type="button" id="filter-free" aria-pressed="false" aria-controls="accounts">Free</button>
+        <button type="button" id="filter-attention" aria-pressed="false" aria-controls="accounts">Needs attention</button>
       </div>
       <div class="toolbar" id="toolbar" hidden>
         <label class="search-field">
@@ -60,8 +63,11 @@
     <details class="history-panel" id="routing-activity">
       <summary>Routing activity <span id="activity-count" class="muted"></span></summary>
       <div class="activity-body">
-        <p id="next-attempt" class="muted small"></p>
-        <ol id="activity" class="activity"></ol>
+        <div class="activity-foot">
+          <p id="next-attempt" class="muted small"></p>
+          <button id="open-history" class="quiet-button" type="button" aria-haspopup="dialog" aria-controls="routing-history">Routing history</button>
+        </div>
+        <ol id="activity" class="activity" tabindex="0" aria-label="Recent routing activity"></ol>
         <p id="activity-empty" class="muted small" hidden>No recent activity.</p>
         <div class="activity-foot">
           <p class="muted small">See Request Events for the account that served a request.</p>
@@ -84,6 +90,20 @@
     <button id="reset-confirm" type="button" hidden>Use 1 reset credit</button>
   </div>
 </dialog>
+<dialog id="routing-history" class="reset-dialog history-dialog" aria-labelledby="routing-history-title">
+  <header class="help-head">
+    <h2 id="routing-history-title">Routing history</h2>
+    <button id="close-history" type="button" autofocus>Close</button>
+  </header>
+  <div id="history-content" class="help-content" tabindex="0" role="region" aria-label="Routing history details">
+    <p class="muted small">Picks and no picks count scheduler calls; one request can make several calls. CPA executions do not prove a reply reached the caller.</p>
+    <p id="history-summary" class="small"></p>
+    <p id="history-retention" class="muted small"></p>
+    <ol id="history-events" aria-label="Latest routing events"></ol>
+    <p id="history-status" class="muted small" role="status" tabindex="-1"></p>
+    <button id="history-next" type="button" hidden>Load older events</button>
+  </div>
+</dialog>
 <dialog id="monitor-help" class="help-drawer" aria-labelledby="help-title">
   <header class="help-head">
     <h2 id="help-title">How it works</h2>
@@ -93,46 +113,65 @@
     <p class="help-intro">See which account the router picked, why it picked it, and what quota is left.</p>
     <!-- Keep this guide and docs/monitor.md in sync with user-visible behavior. -->
     <section class="help-topic">
-      <h3>How the router picks an account</h3>
-      <p>A request pinned by the caller goes to that account first. Otherwise, the router prefers the account with <strong>Manual priority</strong> if CPA offers that same member for the request. If not, it uses automatic routing.</p>
-      <p><strong>Weekly reset priority on:</strong> The header shows the window, for example <strong>Weekly priority 12h</strong>. Before either routing mode, the router prefers a usable account whose confirmed weekly quota resets soonest within your window (12 hours by default). A lower tier can go first. A reset exactly at the cutoff counts. If none qualifies, or weekly times tie, use the routing mode below.</p>
-      <p class="help-example"><strong>Example:</strong> In Tier priority, A is priority 20 and resets weekly next week. B is priority 10, has quota left in both windows, and resets weekly in 8 hours. With a 12-hour window, B goes first. With a 6-hour window, A goes first until B enters that window. If B hits its five-hour limit, use A.</p>
-      <p>CPA still controls model access, cooldowns, and requests pinned to one account. The router does not move work that is already running.</p>
+      <h3>Smart Routing</h3>
+      <p>A request pinned by the caller goes to that account first. Otherwise, the router prefers the account with <strong>Manual priority</strong> if CPA offers that same member for the request. When neither applies, Smart Routing compares eligible accounts with usable quota.</p>
+      <p>For estimates, the router compares fresh readings from the same window during intervals with no reported CPA work. It uses recent demand, including token counts, to simulate lighter and heavier traffic in five-minute steps. It looks ahead 60–120 minutes to cover nearby resets and times when quota might run out. It allows for pending work and prefers a choice that could serve more requests.</p>
+      <p>When the choices could serve about the same amount of work, the router compares deadlines: the next real reset or an earlier estimated time to run out. Without a reliable estimate, it uses the nearest confirmed reset, whether five-hour or weekly. An idle five-hour timer does not count.</p>
+      <p>For close deadlines, the router can favor quota dropping faster if it could run out before reset. Close means within a quarter of the time to the first deadline, up to 15 minutes. Otherwise, it can keep a pick made in the last 2 minutes for this model when that account’s deadline is within 2 minutes of the earliest comparable deadline. It won’t keep a pick this way when the first deadline is in 5 minutes or less, such as a reset due in 5 minutes. Stronger expected gains, faster quota loss or room for pending requests can take priority.</p>
+      <p>A recent upstream 502, 503 or 504 makes the router prefer another eligible account for that model for 60 seconds. This is not a block: the only usable account can still be picked, and caller pins and Manual priority take precedence. Estimates change the order, never eligibility. CPA still controls model access, cooldowns and retries. Running requests do not move.</p>
+      <p>After capacity pressure causes an account to be passed over, the router may prefer another viable option for the same model for up to 60 seconds. The preference lasts only while a quota window has less room than the larger of pending selections or reported active work, plus two typical requests. It ends sooner if that room recovers or the account or reset window changes. This is not a block; an impending reset can take precedence. For example, if A is tight after recent pressure and B has room, B may be preferred briefly.</p>
+      <p class="help-example"><strong>Example:</strong> A resets in 61 minutes. B could run out in 75 minutes, before its reset. With similar expected work, the router may pick B while it still has quota. If A resets in 5 minutes instead, A comes first. If B just returned a 503 for this model, the router can prefer A until that error wears off.</p>
     </section>
     <section class="help-topic">
-      <h3>Routing mode</h3>
-      <p><strong>Tier priority</strong> (default): Use the highest usable tier first. Within that tier, prefer the account whose five-hour quota resets soonest. Unknown or stale quota in the top remaining tier leaves the choice to CPA.</p>
-      <p><strong>Earliest reset:</strong> Prefer the soonest five-hour reset across all accounts with known usable quota. An active timer comes before an idle timer. The list still shows Tier 1 first, then Tier 2 and so on. Tier order never breaks ties. If no usable account is known and quota is uncertain, CPA decides.</p>
-      <p>In both modes, a confirmed future five-hour reset comes before usable quota with no reset time. Exact ties use the account ID. The list is not a queue.</p>
-      <p class="help-example"><strong>Example:</strong> A has priority 20 and resets in an hour. B has priority 10 and resets in 10 minutes. With no other preference, Tier priority picks A and Earliest reset picks B. Both modes still show A’s tier first.</p>
+      <h3>Read the estimates</h3>
+      <p><strong>Learning</strong> means the router needs more readings. <strong>Quiet</strong> means no quota use was observed, not that the account was idle. <strong>Estimate unavailable</strong> means there’s too little usable evidence.</p>
+      <p><strong>Observed:</strong> The quota dropped between checks with no reported CPA work. That alone cannot prove use outside CPA. <strong>pts/hour</strong> means percentage points per hour for the named window. <strong>Est. empty at</strong> is a forecast in your local time, not a reset or a guarantee. Confidence describes the estimate. <strong>Reserved</strong> counts selections the router still allows for, even if a reply arrived before the next quota check. It is not a count of active requests.</p>
+      <p class="help-example"><strong>Example:</strong> If the five-hour bar drops from 80% to 76% in an hour, that’s 4 points per hour.</p>
     </section>
     <section class="help-topic">
       <h3>Manual priority</h3>
       <p>Click the outline pin on an eligible row to prefer one account router-wide until its 5h quota ends. The filled pin marks your preference, not a request lock. A quota update won’t cancel your click if the same account and window are still eligible. If the window or someone’s choice changed, check the updated row before trying again. After a restart, the router checks for the same member and window before preferring it again. Click another pin to switch, or click the filled pin or <strong>Resume automatic</strong> to clear it, even when filters hide the row. This does not edit settings or interrupt running requests.</p>
       <p><strong>Waiting for timer to start</strong> means the first confirmed five-hour window sets the end time. <strong>Temporarily falling back</strong> means the preference is paused. A temporary failure or an unsupported model can send requests back to automatic routing without clearing the preference.</p>
+      <p>After a restart, a restored choice stays paused until verified. If CPA has not loaded the account yet, the choice can wait up to two minutes from the first successful account-list check. This does not extend its expiry. A confirmed mismatch, disabled account or other ending condition still clears it. For example, if B appears and is verified during that wait, priority can resume until its original expiry.</p>
       <p>Priority ends at the observed reset, after a confirmed reset credit is used, when a new five-hour window is confirmed early, or when five-hour or weekly quota runs out. It also ends if the account is removed, disabled, replaced, becomes Free or needs sign-in. Pins use the same local CPA connection and private <code>warmup_state_dir</code> as recovery, but warmup can be off.</p>
       <p class="help-example"><strong>Example:</strong> You prefer B until 2:00. A request pinned to A still goes to A first. If only A supports the next model, the router can pick A again. B keeps priority for other requests.</p>
     </section>
     <section class="help-topic">
-      <h3>Selected or CPA decided?</h3>
-      <p><strong>Selected</strong> marks the plugin’s latest pick for the model shown, not proof of which account served the request. <strong>Manual priority</strong> in Routing activity explains a past pick, not necessarily your current preference. <strong>CPA decided</strong> means the router left the choice to CPA. Both modes group rows by tier. Within each tier, the list follows the saved Routing order when available, otherwise alphabetical order. Filters keep the original tier numbers.</p>
-      <p class="help-example"><strong>Example:</strong> <strong>Routing activity</strong> says “Weekly quota resets soon” for B. If CPA retries on A, <strong>Request Events</strong> shows which account actually served the request.</p>
+      <h3>Selected, No pick or CPA decided?</h3>
+      <p><strong>Selected</strong> marks the plugin’s latest pick for the model shown, not proof of which account served the request. <strong>Manual priority</strong> in Routing activity explains a past pick, not necessarily your current preference. <strong>No pick</strong> with <strong>No observed usable quota</strong> means the plugin did not find usable quota. For an unpinned Codex request, the plugin can end that selection round when every offered account is known to be excluded. Unknown quota never ends the round on that basis. <strong>CPA decided</strong> means the router left the choice to CPA, for example when quota was unknown. Rows stay in alphabetical order by account name, not the order requests will use them.</p>
+      <p><strong>At pick</strong> compares the selected account with its strongest eligible <strong>Alternative</strong>, if any. Look on the selected row or in <strong>Routing activity</strong>. Percentages and minutes are from the time of that pick, not the current bars. <strong>Reset in</strong> is a scheduled refill. <strong>Est. empty in</strong> is a prediction. <strong>No reliable estimate</strong> does not mean no one used the account.</p>
+      <p>A <strong>90 min simulation</strong> means the router looked 90 minutes ahead. <strong>Expected to fit more requests</strong> means starting here could let the accounts together handle more work. <strong>Nearest known reset</strong> or <strong>Estimated to run out sooner</strong> points to the first deadline.</p>
+      <p><strong>Faster quota drop in a close call</strong> means the router tried to use quota before it ran out. <strong>Room for pending requests</strong> accounts for work already assigned. <strong>Kept the current account</strong> avoids switching for little benefit. <strong>Preferred another account after a recent upstream error</strong> means another eligible account was picked for that model. <strong>Account ID broke the tie</strong> means the router used a stable ID when the choices matched.</p>
+      <p>Older picks may show only a reason: <strong>Forecast favors this account</strong> reflects expected demand or an earlier predicted limit. <strong>Reset fallback</strong> uses a known reset or the account ID. Search and quota filters only hide rows. Choosing a model also filters picks in Routing activity.</p>
+      <p class="help-example"><strong>Example:</strong> B showed “Est. empty in 75 min” at 10:00. At 10:20 that pick still says 75 min. If CPA retries on A, check <strong>Request Events</strong> for the account that served the request.</p>
+    </section>
+    <section class="help-topic">
+      <h3>Routing history</h3>
+      <p>Open <strong>Routing history</strong> inside <strong>Routing activity</strong> to see the latest events for all models. A switch compares two picks for the same model. <strong>No pick</strong> counts a scheduler call where the plugin did not choose an account; one request can cause several calls. A <strong>Failover</strong> is a successful CPA execution on another account after a failed execution for the same request trace. It does not prove a reply reached the caller.</p>
+      <p><strong>Window expired</strong> shows the last quota sample before the router saw a used window expire. It does not measure wasted quota. The summary covers retained events: up to 7 days and 65,536 events with private storage, or up to 4,096 events in memory only. The dialog loads up to 50 events at a time; choose <strong>Load older events</strong> to see more.</p>
+      <p><strong>Early refill detected</strong> is separate from a scheduled window expiry and unused quota. Two fresh readings can confirm an early refill; a deadline change alone is not enough. For example, 94% used → 0% used can indicate a refill before the scheduled reset. The time is when the router observed it, not the provider’s refill time. Other members confirmed in the same window in the prior 10 minutes are context, not proof of a provider-wide refill. The detection only adds a history entry; it does not change routing.</p>
+      <p><strong>Account evidence</strong> shows recorded reasons for individual accounts at a pick or no pick. Missing or incomplete evidence does not explain missing accounts. <strong>Unknown</strong> means there is not enough evidence to say; <strong>Not offered by CPA</strong> does not say why. <strong>Pinned to another account</strong> is shown only when established. For example, A may be usable while B was not offered.</p>
+      <p><strong>Sampled demand</strong> counts picks, not no-pick events, across models in the 15 minutes before reset, excluding the reset instant. Eligible includes selected; partial evidence is marked. It cannot prove exact unused or wasted quota. For example, two picks may include one selection of A.</p>
+      <p><strong>Delivery</strong> shows Combo’s separate observation: empty stream, failed before output, output forwarded, or interrupted. A selection reference links observations when available. It does not prove the client received output or that new usage occurred. For example, forwarded output may still be interrupted later.</p>
+      <p class="help-example"><strong>Example:</strong> The router picks A, then B for the same model: that’s a switch. If CPA reports an error for A and a success for B on the same trace, that’s a failover. If the last five-hour sample showed 12% left, the history can show 12% even if more quota was used before reset.</p>
     </section>
     <section class="help-topic">
       <h3>Read quota and filters</h3>
       <p>Compare <strong>5h quota left</strong> and <strong>Weekly left</strong> down the list. Below each bar, <strong>Resets in</strong> shows the time left, for example <strong>Resets in 22m</strong>. If there’s a monthly-only plan, the second quota column is <strong>Week / month</strong> and that row says <strong>Monthly allowance</strong>. On small screens, each bar also has a quota label because the column headings are hidden.</p>
-      <p>When an account has both a five-hour and a weekly limit, it needs room in both. <strong>Not reported</strong> does not mean zero. When a timer passes, the router waits for a fresh reading before treating that quota as restored.</p>
+      <p>When an account has both a five-hour and a weekly limit, it needs room in both. <strong>Not reported</strong> does not mean zero. When a timer passes, the router waits for a fresh reading before treating that quota as restored. After a restart, still-fresh Free or exhausted restrictions can carry over for the same account; a saved reading does not make an account eligible.</p>
       <ul class="help-filters">
         <li><strong>All</strong> includes Free accounts and unknown readings.</li>
         <li><strong>Available</strong> shows non-Free accounts with usable quota. CPA may still limit routing.</li>
-        <li><strong>Exhausted</strong> shows non-Free accounts that hit a quota limit.</li>
-        <li><strong>Free</strong> shows accounts skipped by automatic Codex routing and warmup. These rows hide routing and warmup notices. Quota checks continue. For example, when a check reports Plus after renewal, the Free exclusion ends automatically. Model restrictions can still apply.</li>
+        <li><strong>Exhausted</strong> shows non-Free accounts that hit a general or selected-model quota limit.</li>
+        <li><strong>5h exhausted</strong> and <strong>Weekly exhausted</strong> show non-Free accounts with that confirmed general window at 100% used or more, before its reset. An account can appear in both. Failed or stale reads and passed resets are not included; monthly-only and model-only limits are not weekly limits. Counts follow search and filters do not fetch data.</li>
+        <li><strong>Free</strong> shows accounts skipped by automatic Codex routing and warmup. These rows hide routine routing and warmup notices. Quota checks continue. For example, when a check reports Plus after renewal, the Free exclusion ends automatically. Model restrictions can still apply.</li>
+        <li><strong>Needs attention</strong> shows accounts that need sign-in, are unavailable in CPA, or whose latest quota check failed, including Free accounts. Each row says why. A brief failed check can clear by itself; <strong>Sign-in required</strong> needs you to reconnect the account. Used-up quota and normal cooldowns are not included. For example, an account with an expired login appears here and leaves after you sign in and CPA confirms it.</li>
       </ul>
       <p class="help-example"><strong>Example:</strong> An account with 60% weekly quota left and 0% five-hour quota left still shows as exhausted while that five-hour limit applies.</p>
     </section>
     <section class="help-topic">
       <h3>When quota comes back</h3>
-      <p>When quota is exhausted, the warning icon and reset time replace routine routing and warmup waits. If quota is available but CLIProxyAPI (CPA) still blocks the account, look for <strong>Routing · On hold until</strong>.</p>
+      <p>When quota is exhausted, the warning icon and reset time replace routine routing and warmup waits. Weekly exhaustion waits for the weekly reset and a fresh check, even when the five-hour timer is idle. A failed quota read cannot confirm warmup; if the provider rejects the quota check with 401, sign in to the provider again. For example, a failed read leaves the last timer unconfirmed. If quota is available but CLIProxyAPI (CPA) still blocks the account, look for <strong>Routing · On hold until</strong>.</p>
       <p>After a fresh reading shows room again, recovery can check an old quota cooldown, even with warmup off. It sends no test prompt and spends no reset credit. Recovery needs the matching CPA build, its numeric loopback address (<code>warmup_cpa_url</code>) and the management key in the private state directory (<code>warmup_state_dir</code>).</p>
       <ul class="help-filters">
         <li><strong>Checking recovery</strong> means the router is checking whether quota has returned.</li>
@@ -145,13 +184,16 @@
     </section>
     <section class="help-topic">
       <h3>Use a reset credit</h3>
-      <p>The reset icon under <strong>Credits</strong> shows available Codex reset credits. <strong>0</strong> means none available; <strong>?</strong> means the count was not reported. Open it to check the list. Only <strong>Use 1 reset credit</strong> spends a credit. After a confirmed reset the router checks quota again. A reset does not guarantee an immediate request.</p>
+      <p>The reset icon under <strong>Credits</strong> shows available Codex reset credits. <strong>0</strong> means none available; <strong>?</strong> means the count was not reported. Open it to check the list. Only <strong>Use 1 reset credit</strong> spends a credit. A reset does not guarantee an immediate request.</p>
+      <p>After Codex confirms a reset, the router checks that account right away. If it still looks exhausted, <strong>Reset confirmed · Checking quota…</strong> means the router can check up to four more times over the next minute. These checks spend no credits. You can close the dialog. The account stays under <strong>Exhausted</strong> until a reading shows quota again.</p>
       <p class="help-example"><strong>Example:</strong> If one credit expires in 3 days and another in 10, the first is marked <strong>Used next</strong>. Closing the dialog spends nothing.</p>
     </section>
     <section class="help-topic">
       <h3>What warmup does</h3>
       <p><strong>Timer not started</strong> means two fresh checks show no use and the five-hour reset time keeps moving forward. A full bar alone is not enough.</p>
-      <p>Optional warmup sends a small real request to start that timer. It uses quota and does not change routing order. It waits for usable quota, including weekly quota, and a free moment on that account. A weekly reset alone does not trigger warmup.</p>
+      <p>Optional warmup sends a small real request to start that timer. It uses quota and does not change routing order. It waits for usable quota, including weekly quota, and a free moment on that account. A weekly reset alone does not trigger warmup. Warmup is not guaranteed to run.</p>
+      <p>Next to an idle timer the row gives one short reason: <strong>Warmup queued · starting soon</strong>, <strong>Warmup waiting · confirming the timer is idle</strong>, or <strong>Warmup already tried for this idle period</strong>. When weekly or monthly quota is used up, the five-hour line reads <strong>Timer not started · waits for weekly reset</strong> (or monthly) and the single exhausted notice explains the rest. If warmup is off, the monitor cannot show that setting.</p>
+      <p class="help-example"><strong>Example:</strong> An idle account with quota left is busy with a request. Warmup waits until that account is quiet.</p>
       <p>If warmup starts first, a new unpinned request for that account can wait up to 3 seconds total. Other accounts and requests already running do not wait. The timer may take longer to appear.</p>
       <p>When a quota wait ends, warmup checks the account and model again. A brief delay needs no action. After three failed checks in a row, <strong>Warmup delayed · Check CPA access and account status</strong> means to check the router’s connection to CPA and the account there. It retries automatically.</p>
       <p>After a reply the router checks quota to confirm the timer. If the reply is uncertain, it can retry once, 10–20 minutes later, only if two new checks after the wait still show an idle timer and usable quota.</p>
@@ -165,8 +207,8 @@
     </section>
     <section class="help-topic">
       <h3>Where to change settings</h3>
-      <p>In <strong>Plugin management</strong>, open the Quota First Router settings in CPA. Choose <strong>Tier priority</strong> (<code>tier_priority</code>) or <strong>Earliest reset</strong> (<code>earliest_reset</code>) under <strong>Routing mode</strong> (<code>routing_mode</code>). <strong>Weekly reset priority</strong> (<code>weekly_reset_priority</code>) is off by default and separate from warmup. Set <strong>Weekly reset priority hours</strong> (<code>weekly_reset_priority_hours</code>) to a whole number from 1 to 48. The monitor shows the mode and, when the switch is on, the weekly window.</p>
-      <p class="help-example"><strong>Example:</strong> If you want higher tiers to come first again, choose <strong>Tier priority</strong>, clear any manual priority and turn off <strong>Weekly reset priority</strong>. You don’t need to turn off the router or warmup.</p>
+      <p>Smart Routing is automatic. Open <strong>Plugin management</strong> in CPA for Quota First Router settings, including optional warmup. The monitor has no settings.</p>
+      <p class="help-example"><strong>Example:</strong> To stop preferring B, click <strong>Resume automatic</strong> here. You don’t need to change warmup.</p>
     </section>
   </div>
 </dialog>

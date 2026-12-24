@@ -1,30 +1,23 @@
 # Quota First Router
 
-A Codex OAuth scheduler plugin for **CLIProxyAPI**. Base routing and the monitor work with stock CPA 8.1.0. Manual priority, early refill recovery and warmup need the [matched 8.1.13 host](host/README.md). By default it preserves your account tiers and uses the account whose **five-hour quota resets soonest within the highest usable tier**.
+A Codex OAuth scheduler for **CLIProxyAPI**. **Smart Routing** aims to serve more of your real requests before allowances reset or get used elsewhere. It compares all eligible accounts without changing their CPA priorities, request lengths or credentials. It never calls an AI service to make a pick.
+
+**Development preview:** the published store version does not include Smart Routing. Use the [matched CPA host](host/README.md) and [private local connection](docs/operations.md#smart-routing) for activity tracking. Without that evidence, the router uses reset times and reservations, not guessed outside activity.
 
 ## Example
 
-| Priority | Account | Reset in | Remaining | Selection |
-|---:|---|---:|---:|---|
-| 20 | A | 20 minutes | 40% | First |
-| 20 | B | 2 hours | 70% | After A is unavailable |
-| 20 | C | 5 minutes | 0% | Skipped |
-| 10 | D | 10 minutes | 80% | Only when tier 20 has no usable account |
+A has 60% left and resets in two hours. B has 20% left and resets in four hours. With no activity history, A wins. If B repeatedly loses four percentage points every five minutes when CPA has no local work for it, B may run out in 25 minutes. The router can prefer B while that evidence lasts. A forecast does not prove who used the quota.
 
-Set **Routing mode** (`routing_mode`) to `earliest_reset` and D wins this example instead: it resets in ten minutes. Its priority stays 10. Use the pin on an eligible row for a router-wide **Manual priority** until the current five-hour window ends. [Setup and limits](docs/operations.md#manual-priority).
-
-Higher numeric priority means a higher tier. The scheduler never changes priorities or credentials. Requests already running are not moved. By default, newly available higher-tier accounts take precedence on new selections. For immediate operator removal, disable an account: CPA may retain deleted files in its live roster until watcher reconciliation; the plugin removes its cache entry when the host roster drops it.
+With similar expected work, B can also win if A resets in 61 minutes and B could run out in 75. If A resets in five minutes instead, that is not a close call: the earlier deadline takes priority. Open **Routing activity** to compare the pick with its strongest eligible alternative using the numbers at decision time.
 
 ## Rules
 
 - Only requests exclusively routed to **Codex** are handled. Claude and mixed-provider requests use CPA's router unchanged.
 - CPA filters model eligibility, authentication, cooldowns, disabled accounts, attempted accounts, and explicit account pinning before offering candidates.
-- Fresh exhausted five-hour, weekly/monthly, or applicable model-specific windows exclude an account. All accounts exhausted means CPA's normal no-capacity error, not an upstream attempt with a known-empty account.
-- **Manual priority** prefers the selected member for new requests if CPA offers it normally. It takes precedence over weekly and mode ranking but never locks traffic to that member. Click **Resume automatic** to cancel.
-- Optional **Weekly reset priority** (`weekly_reset_priority: true`): prefer a fresh, usable account with a confirmed weekly reset within the configured window (12 hours by default), even across tiers. For example, a priority-10 account resetting weekly in 8 hours beats a priority-20 account resetting next week. The earliest weekly deadline wins; ties use the configured routing mode. If none qualifies, that mode applies to all usable accounts. Expired, monthly and model-only windows never trigger this rule.
-- **Tier priority** — within the highest usable tier: nearest future five-hour reset first; equal times use credential ID; known reset times precede unknown reset times with otherwise known available quota. Some Codex plans expose only a monthly window: when the quota response explicitly says `allowed: true`, those accounts remain usable but sort after accounts with a known five-hour reset in the same tier.
-- In Tier priority, if any candidate's quota is unknown/stale in the highest usable tier, delegate to CPA rather than accidentally skip that tier. Exclusions for other fresh exhausted accounts still apply. Ranking is not guaranteed during this fallback.
-- **Earliest reset** ranks known usable accounts across all tiers by five-hour reset, active before idle and missing timestamps last. Ties use credential ID, never priority or remaining percentage. Unknown quota only delegates if no known usable choice remains.
+- Fresh exhausted five-hour, weekly/monthly, or applicable model-specific windows exclude an account. When every offered account is known to be excluded, an automatic Codex selection can stop immediately instead of repeating the same empty round.
+- **Manual priority** prefers the chosen member when offered normally. Use **Resume automatic** to clear it. Existing requests are never moved.
+- Background planning compares possible first choices under different demand and consumption scenarios. Pending requests count toward expected use. A prediction never bypasses a cooldown, blocks a usable account by itself, or authorizes recovery.
+- Without a reliable prediction the router compares active five-hour and confirmed weekly deadlines. A sliding idle horizon is not an expiry. A recent pick for the same model can break a close call, except near an imminent deadline. After a reported 502/503/504, prefer another eligible account with room on that model for up to a minute. If only uncertain options remain, CPA decides subject to exclusions.
 - After a reset timestamp passes, request a new observation; do not infer replenishment from a clock alone. Until refreshed, that snapshot is unknown (fail open to CPA).
 - [Early refill recovery](docs/operations.md#automatic-quota-recovery) uses two fresh readings and the next normally ranked request. A completed response can lift the matching CPA quota hold. No test prompt or automatic credit redemption is involved.
 - Quota polling only reads provider usage. Optional [five-hour warmup](docs/operations.md#optional-codex-warmup) is off by default. It remembers confirmed resets across restarts and can send a small account-pinned request when two fresh checks still show an eligible idle timer.
@@ -84,15 +77,12 @@ For a first installation, copy a regular platform library (`.so`, `.dylib`, `.dl
 - **Enabled** (0.2.0): chooses accounts and skips known exhausted and provider-confirmed Free accounts on Codex-only requests.
 - **Disabled**: CPA routes normally, and the plugin stops polling quota.
 
-Before upgrading an older shadow installation, disable it and remove its legacy `mode` setting. Enable it only when you want it to route requests. Published v0.1.x builds still have the older mode setting.
+Smart Routing is automatic. Remove obsolete routing mode and weekly priority keys from older configurations.
 
 ### Configuration
 
 | Key | Default | Allowed / meaning |
 |---|---|---|
-| `routing_mode` | `tier_priority` | `tier_priority` or `earliest_reset` |
-| `weekly_reset_priority` | `false` | Prefer usable accounts with a weekly reset within the configured window, across tiers. |
-| `weekly_reset_priority_hours` | `12` | Whole hours from 1 to 48. Used only when weekly reset priority is on. |
 | `poll_interval` | `1m` | `1m`–`1h` |
 | `max_age` | `5m` | At least poll interval, at most `1h` |
 | `request_timeout` | `10s` | `1s`–`30s`, quota GET timeout |
@@ -104,7 +94,7 @@ The worker wakes for the next due quota check or after 30 seconds to check the r
 
 ## Account quota monitor
 
-The **Quota First Router** page shows quota left, reset timers, Codex reset credits, account filters, picks and polling issues. An authenticated operator can confirm spending one available reset credit for an account. Open **How it works** for short examples. Public HTML is generic; account diagnostics require management login. A pick is not proof of which account served a request. See the [monitor guide](docs/monitor.md) and [release notes](https://github.com/kazimshah39/quota-first-router/releases). Optional warmup is off by default and requires [extra setup on Linux or macOS](docs/operations.md#optional-codex-warmup).
+The **Quota First Router** page shows quota left, reset timers, estimates, Codex reset credits, account filters, picks and polling issues. An authenticated operator can confirm spending one available reset credit for an account. Open **Routing activity → Routing history** for recent switches, per-account evidence, reported failovers, sampled demand before resets and separate Combo delivery observations. Early refill events show when the router observed a confirmed change, not when the provider refilled; they are separate from scheduled resets and unused quota metrics. For example, two fresh readings of 94% used → 0% used can confirm an early refill; a deadline change alone cannot. Detection only adds a history event; it does not change routing. These reports do not prove client receipt, new usage or exact unused quota. Open **How it works** for short examples. Public HTML is generic; account diagnostics require management login. A pick is not proof of which account served a request. See the [monitor guide](docs/monitor.md) and [release notes](https://github.com/kazimshah39/quota-first-router/releases). Optional warmup is off by default and requires [extra setup on Linux or macOS](docs/operations.md#optional-codex-warmup).
 
 ## Authenticated diagnostics
 
@@ -127,6 +117,6 @@ Use existing CPA management authentication. The status response contains mode, s
 
 `references/` contains four independent, ignored Git clones for research (reset-router, CPA, 9router, and official OpenAI Codex). They are not submodules or build dependencies. MIT-licensed code was adapted from WebDevCaptain/quota-reset-router; required attribution is retained. Plugin metadata points to [this project](https://github.com/kazimshah39/quota-first-router); upstream code attribution remains in LICENSE and THIRD_PARTY_NOTICES.md.
 
-Claude support is intentionally not implemented. Add a separate quota provider/normalizer later, then reuse the tier/reset policy with provider-specific tests.
+Claude support is intentionally not implemented. Add a separate quota provider/normalizer later, then reuse the scheduling policy with provider-specific tests.
 
 Quota endpoints are provider implementation details and can change. Near-empty accounts can be exhausted between polling and inference; CPA handles the resulting failure and retries another eligible account. Cross-account switching may reduce prompt-cache reuse. Explicit pinning/host-retained connections remain under CPA control rather than being forcibly rerouted.

@@ -31,9 +31,10 @@ type routingObservation struct {
 }
 
 type routingReply struct {
-	Status string    `json:"status"`
-	Until  time.Time `json:"until"`
-	Guard  string    `json:"guard"`
+	Activity *hostActivity `json:"activity,omitempty"`
+	Status   string        `json:"status"`
+	Until    time.Time     `json:"until"`
+	Guard    string        `json:"guard"`
 }
 
 func tokenDigest(c credential) string {
@@ -67,25 +68,57 @@ func (e *engine) sendRoutingObservation(ctx context.Context, q routingObservatio
 	}
 }
 
-type resetCooldownProof struct {
+// A confirmed reset can precede the updated usage response. The optional
+// pre-reset CPA guard is never obtained again during these checks.
+type resetConfirmation struct {
 	member, digest, guard string
 	redeemedAt            time.Time
+	checks                int
 }
 
-func (e *engine) captureResetCooldown(ctx context.Context, t resetTicket, c credential) *resetCooldownProof {
+func (s *accountState) followReset(now time.Time, maxAge time.Duration) {
+	pending := s.resetConfirmation
+	if pending == nil {
+		return
+	}
+	s.resetConfirmation = nil
+	q := s.Snapshot
+	// Only a successful, still-exhausted reading can extend the wait. In
+	// particular, never retry a guard after a usable read or an I/O error.
+	if s.LastError != "" || q == nil || q.warmupAccountKey != pending.member || q.tokenDigest != pending.digest ||
+		!q.ReadAt.After(pending.redeemedAt) || q.availability("", now, maxAge) != "exhausted" {
+		return
+	}
+	delays := [...]time.Duration{3 * time.Second, 7 * time.Second, 15 * time.Second, 25 * time.Second}
+	if pending.checks >= len(delays) {
+		return
+	}
+	next := now.Add(delays[pending.checks])
+	if next.After(pending.redeemedAt.Add(time.Minute)) {
+		return
+	}
+	if next.Before(s.NextRefresh) {
+		s.NextRefresh = next
+	}
+	updated := *pending
+	updated.checks++
+	s.resetConfirmation = &updated
+}
+
+func (e *engine) captureResetCooldown(ctx context.Context, t resetTicket, c credential) string {
 	digest := tokenDigest(c)
 	r, ok := e.sendRoutingObservation(ctx, routingObservation{ID: t.id, Index: t.index, Member: t.member, Digest: digest, Capture: true})
-	if !ok || r.Guard == "" {
-		return nil
+	if !ok {
+		return ""
 	}
-	return &resetCooldownProof{member: t.member, digest: digest, guard: r.Guard}
+	return r.Guard
 }
 
-func (e *engine) observeRouting(ctx context.Context, id, index string, started time.Time, s quotaSnapshot, proof *resetCooldownProof) (routingReply, bool) {
+func (e *engine) observeRouting(ctx context.Context, id, index string, started time.Time, s quotaSnapshot, proof *resetConfirmation) (routingReply, bool) {
 	now := e.now()
 	q := routingObservation{ID: id, Index: index, Member: s.warmupAccountKey, Digest: s.tokenDigest, Started: started, Read: s.ReadAt, Five: s.recoveryFive, Week: s.recoveryWeek}
 	q.Usable = !s.ambiguous && resetQuotaRestored(s, q.Member, started, now, min(e.cfg.MaxAge, 2*time.Minute))
-	if q.Usable && proof != nil && proof.member == q.Member && proof.digest == q.Digest && !started.Before(proof.redeemedAt) && now.Sub(proof.redeemedAt) < 2*time.Minute {
+	if q.Usable && proof != nil && proof.guard != "" && proof.member == q.Member && proof.digest == q.Digest && !started.Before(proof.redeemedAt) && now.Sub(proof.redeemedAt) < 2*time.Minute {
 		q.Redeemed = proof.guard
 	}
 	return e.sendRoutingObservation(ctx, q)

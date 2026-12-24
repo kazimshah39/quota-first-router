@@ -24,10 +24,11 @@ func newWarmupProbe() warmupProbe {
 	return warmupProbe{client: newHTTPFetcher().client, endpoint: warmupResponsesURL}
 }
 
-func (p warmupProbe) send(ctx context.Context, c credential, model string) string {
+// Once Do starts, even an error or explicit refusal may have reached the provider.
+func (p warmupProbe) send(ctx context.Context, c credential, model string) (outcome string, mayHaveSent bool) {
 	client, cleanup, err := codexClientForProxy(p.client, c.ProxyURL)
 	if err != nil {
-		return "refused"
+		return "refused", false
 	}
 	defer cleanup()
 	body, _ := json.Marshal(map[string]any{
@@ -36,7 +37,7 @@ func (p warmupProbe) send(ctx context.Context, c credential, model string) strin
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "refused"
+		return "refused", false
 	}
 	req.Header.Set("Authorization", "Bearer "+c.AccessToken)
 	req.Header.Set("ChatGPT-Account-ID", c.AccountID)
@@ -45,16 +46,19 @@ func (p warmupProbe) send(ctx context.Context, c credential, model string) strin
 	req.Header.Set("User-Agent", "codex_cli_rs/"+warmupCodexVersion)
 	req.Header.Set("Version", warmupCodexVersion)
 	req.Header.Set("Originator", "codex_cli_rs")
+	if ctx.Err() != nil {
+		return "unknown", false
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "unknown"
+		return "unknown", true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusRequestTimeout {
-		return "refused"
+		return "refused", true
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "unknown"
+		return "unknown", true
 	}
 	read := bufio.NewScanner(io.LimitReader(resp.Body, warmupHTTPMax))
 	read.Buffer(make([]byte, 4096), maxUsageBytes)
@@ -71,12 +75,12 @@ func (p warmupProbe) send(ctx context.Context, c credential, model string) strin
 		}
 		switch event.Type {
 		case "response.completed":
-			return "sent" // Only subsequent quota evidence confirms the timer.
+			return "sent", true // Only subsequent quota evidence confirms the timer.
 		case "response.failed", "response.incomplete", "error":
-			return "not_confirmed" // Do not replay an explicit stream result.
+			return "not_confirmed", true // Do not replay an explicit stream result.
 		}
 	}
-	return "unknown"
+	return "unknown", true
 }
 
 func (e *engine) warmupCredential(c warmupCandidate) (credential, string) {

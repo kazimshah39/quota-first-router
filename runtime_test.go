@@ -14,11 +14,8 @@ import (
 
 func TestReleaseDefaults(t *testing.T) {
 	cfg, err := decodeConfig(nil)
-	if err != nil || cfg.PollInterval != time.Minute || cfg.MaxAge != 5*time.Minute || cfg.RequestTimeout != 10*time.Second || cfg.WeeklyResetPriority || cfg.WeeklyResetPriorityHours != 12 {
+	if err != nil || cfg.PollInterval != time.Minute || cfg.MaxAge != 5*time.Minute || cfg.RequestTimeout != 10*time.Second || cfg.WarmupEnabled {
 		t.Fatalf("defaults: %+v %v", cfg, err)
-	}
-	if enabled, err := decodeConfig([]byte("weekly_reset_priority: true")); err != nil || !enabled.WeeklyResetPriority {
-		t.Fatalf("weekly priority setting: %+v %v", enabled, err)
 	}
 	for _, raw := range []string{"enabled: true", "mode: active"} {
 		cfg, err = decodeConfig([]byte(raw))
@@ -47,20 +44,8 @@ func TestRuntimeProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := public.Metadata.ConfigFields
-	if len(fields) != 4 || fields[0].Name != "routing_mode" || fields[0].Type != pluginapi.ConfigFieldTypeEnum || fields[0].Default != tierPriority || strings.Join(fields[0].EnumValues, ",") != "tier_priority,earliest_reset" {
-		t.Fatalf("unexpected mode field: %+v", fields)
-	}
-	fields = fields[1:]
-	if fields[0].Name != "weekly_reset_priority" || fields[1].Name != "weekly_reset_priority_hours" || fields[2].Name != "warmup_after_reset" {
+	if len(fields) != 1 || fields[0].Name != "warmup_after_reset" || fields[0].Type != pluginapi.ConfigFieldTypeBoolean || fields[0].Default != false {
 		t.Fatalf("unexpected drawer fields: %+v", fields)
-	}
-	if fields[1].Type != pluginapi.ConfigFieldTypeInteger || fields[1].Default != float64(12) {
-		t.Fatalf("unexpected hours field: %+v", fields[1])
-	}
-	for _, field := range []pluginapi.ConfigField{fields[0], fields[2]} {
-		if field.Type != pluginapi.ConfigFieldTypeBoolean || field.Default != false {
-			t.Fatalf("unexpected drawer field: %+v", field)
-		}
 	}
 	for _, method := range []string{pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure} {
 		if !strings.Contains(string(p.handle(method, []byte(`{}`))), `"ok":true`) {

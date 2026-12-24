@@ -152,7 +152,7 @@ func TestManagedResetBoundToAccountAndCredit(t *testing.T) {
 	if got := post(dupe).Code; got != "check_again" || posts.Load() != 1 {
 		t.Fatal("old confirmation allowed another POST")
 	}
-	if st := e.states["a.json"]; !st.NextRefresh.IsZero() || st.resetRefresh != 1 || len(e.quotaWake) != 1 {
+	if st := e.states["a.json"]; !st.NextRefresh.IsZero() || st.resetRefresh != 1 || len(e.quotaWake) != 1 || st.resetConfirmation != nil {
 		t.Fatal("POST did not request a quota refresh")
 	}
 	withdraw := ticket()
@@ -169,7 +169,14 @@ func TestManagedResetBoundToAccountAndCredit(t *testing.T) {
 	host.raw = makeCred(user)
 	ok := "reset"
 	consumeCode.Store(&ok)
-	if code := post(ticket()).Code; code != "reset" || posts.Load() != 2 {
-		t.Fatalf("valid confirmed reset did not complete: %s", code)
+	if result := post(ticket()); result.Code != "reset" || result.ConfirmedAt == nil || !result.ConfirmedAt.Equal(now) || posts.Load() != 2 {
+		t.Fatalf("valid confirmed reset did not complete: %+v", result)
+	}
+	row := e.monitor().Accounts[0]
+	if !row.ResetChecking || row.CanCheckResets {
+		t.Fatal("expected confirmation without a CPA cooldown")
+	}
+	if status, result := get(now.UnixMilli()); status != 409 || result.Code != "reset_in_progress" {
+		t.Fatal("second credit offered while waiting")
 	}
 }

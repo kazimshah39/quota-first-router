@@ -45,19 +45,35 @@ async function main() {
   const tick=()=>new Promise(resolve=>setImmediate(resolve));
   const guide = fs.readFileSync(require('node:path').join(__dirname,'../web/monitor.html'),'utf8').match(/<dialog id="monitor-help"[\s\S]*?<\/dialog>/)?.[0];
   assert.ok(guide, 'the guide is included in the dashboard');
-  assert.match(guide, /Weekly reset priority on:[\s\S]*?12 hours[\s\S]*?A lower tier can go first/);
-  assert.match(guide, /Tier priority[\s\S]*?highest usable tier[\s\S]*?five-hour quota resets soonest/);
-  assert.match(guide, /If B hits its five-hour limit, use A/);
-  assert.match(guide, /<code>weekly_reset_priority_hours<\/code>\) to a whole number from 1 to 48/);
   assert.match(guide, /<form method="dialog"><button type="submit" autofocus>Close/);
   assert.match(guide, /id="help-content"[^>]*tabindex="0"[^>]*role="region"[^>]*aria-label=/);
   assert.ok(guide.includes('Only <strong>Use 1 reset credit</strong> spends a credit'));
   const docs = fs.readFileSync(require('node:path').join(__dirname,'../docs/monitor.md'),'utf8');
   for (const source of [guide, docs]) {
-    assert.match(source, /Routing mode[\s\S]*Tier priority[\s\S]*Earliest reset/);
-    assert.match(source, /exactly at the cutoff counts/);
-    assert.match(source, /never breaks ties/);
-    assert.match(source, /Exact ties use the .*account ID/);
+    assert.match(source, /Early refill detected[\s\S]*Two fresh readings[\s\S]*deadline change alone is not enough[\s\S]*94% used → 0% used/);
+    assert.match(source, /not the provider’s refill time[\s\S]*not proof of a provider-wide refill[\s\S]*only adds a history entry; it does not change routing/);
+  }
+  for (const source of [guide, docs]) {
+    assert.match(source, /Smart Routing/);
+    assert.doesNotMatch(source, /tier|earliest reset|weekly (reset )?priority|routing mode/i);
+    assert.match(source, /demand[\s\S]*?nearest confirmed[\s\S]*?five-hour or weekly/i);
+    assert.match(source, /intervals with no reported CPA work.*five-minute steps.*60–120 minutes/);
+    assert.match(source, /quarter of the time to the first deadline, up to 15 minutes/);
+    assert.match(source, /last 2 minutes for this model.*within 2 minutes of the earliest comparable deadline.*first deadline is in 5 minutes or less/);
+    assert.match(source, /upstream 502, 503 or 504.*for that model for 60 seconds.*not a block.*never eligibility/);
+    assert.match(source, /known to be excluded\. Unknown quota never ends the round/);
+    assert.match(source, /still-fresh Free or exhausted restrictions.*saved reading does not make an account eligible/);
+    assert.match(source, /65,536 events.*4,096 events/);
+    assert.match(source, /last quota sample.*used window expire.*does not measure wasted quota/);
+    assert.match(source, /61 minutes.*75 minutes.*5 minutes instead/);
+    assert.match(source, /At pick.*Alternative.*Routing activity/);
+    assert.match(source, /Reset in.*Est\. empty in.*No reliable estimate.*does not mean no one used/);
+    assert.match(source, /Faster quota drop in a close call/);
+    assert.match(source, /Reset confirmed · Checking quota….*four more times.*spend no credits/);
+    assert.match(source, /Learning[\s\S]*Quiet[\s\S]*Estimate unavailable/);
+    assert.match(source, /Observed.*prove use outside CPA.*percentage points per hour/);
+    assert.doesNotMatch(source, /CPA records/);
+    for (const label of ['Forecast favors this account','Reset fallback','Room for pending requests','Kept the current account']) assert.ok(source.includes(label));
     assert.match(source, /matching CPA build.*loopback.*warmup_cpa_url.*warmup_state_dir/);
     assert.match(source, /Manual priority[\s\S]*router-wide[\s\S]*Resume automatic/);
     assert.match(source, /pinned by the caller/);
@@ -75,6 +91,10 @@ async function main() {
     assert.match(source, /two fresh checks show no use/);
     assert.match(source, /up to 3 seconds total/);
     assert.match(source, /A weekly reset alone does not trigger warmup/);
+     assert.match(source, /Warmup queued · starting soon.*Warmup waiting · confirming the timer is idle.*Warmup already tried for this idle period/);
+     assert.match(source, /Timer not started · waits for weekly reset/);
+    assert.match(source, /Weekly exhaustion waits for the weekly reset and a fresh check/);
+    assert.match(source, /failed quota read cannot confirm warmup/);
     assert.match(source, /After three failed checks in a row, .*Warmup delayed · Check CPA access and account status/);
     assert.match(source, /retry once, 10–20 minutes later/);
     assert.doesNotMatch(source, /catch-up|legacy|previous attempt before upgrade|no warmup attempt left/i);
@@ -91,13 +111,13 @@ async function main() {
   submit('secret');assert.equal(requests.length,1);assert.equal(element('key').value,'');
   element('refresh').click();assert.equal(requests.length,1,'one request in flight');
   element('signout').click();assert.equal(requests[0].options.signal.aborted,true);
-  const snapshot={version:'0.2.0',server_time:new Date().toISOString(),mode:'active',state:'healthy',accounts:[],total_accounts:0,fresh_accounts:0,picks:0,routed:0,poll_interval:'1m0s',history:{epoch:'one',started_at:new Date().toISOString(),decisions:[],incidents:[],decision_evictions:0,incident_evictions:0,candidate_truncations:0}};
+  const snapshot={routing_mode:'smart',selection_policy:'smart',server_time:new Date().toISOString(),mode:'active',state:'healthy',accounts:[],total_accounts:0,fresh_accounts:0,picks:0,routed:0,poll_interval:'1m0s',history:{epoch:'one',started_at:new Date().toISOString(),decisions:[],incidents:[],decision_evictions:0,incident_evictions:0,candidate_truncations:0}};
   requests[0].resolve({ok:true,status:200,json:async()=>snapshot});await tick();
   assert.equal(element('private').hidden,true,'late response must not restore logged-out diagnostics');
   assert.equal(element('history-note').textContent,'');
   const now=Date.parse(snapshot.server_time), after=minutes=>new Date(now+minutes*60000).toISOString();
   const quota = {plan_type:'plus',five_hour:{utilization:20,resets_at:after(19)},seven_day:{utilization:62,resets_at:after(2*1440+4*60)},model_windows:{'gpt-example':[{utilization:100,resets_at:after(-1)}]}};
-  const populated = {...snapshot, selection_policy:'near_weekly_reset_then_tier_then_five_hour_reset', weekly_reset_priority_hours:24, total_accounts:4, fresh_accounts:3, history:{...snapshot.history, decisions:[{model:'gpt-example', at:snapshot.server_time, sequence:1, decision:{auth_id:'primary', reason:'near_weekly_reset', candidates:[{auth_id:'primary', priority:20, reason:'ready'}]}}]}, accounts:[
+  const populated = {...snapshot, total_accounts:4, fresh_accounts:3, history:{...snapshot.history, decisions:[{model:'gpt-example', at:snapshot.server_time, sequence:1, decision:{auth_id:'primary', reason:'smart_reset', candidates:[{auth_id:'primary', priority:20, reason:'ready'}]}}]}, accounts:[
     {id:'primary', availability:'ready', next_refresh:after(2), quota:{...quota,read_at:after(-56/60),five_hour:{utilization:0,resets_at:after(300)}}, five_hour_idle:true, warmup_status:'traffic_in_flight'},
     {id:'cached', five_hour_idle:true, availability:'stale', next_refresh:after(1), last_error:'quota_http_503', quota:{read_at:after(-6),five_hour:{utilization:0,resets_at:after(131)}}, warmup_status:'<unexpected status>'},
     {id:'monthly', availability:'ready', next_refresh:'0001-01-01T00:00:00Z', quota:{five_hour_absent:true,seven_day:{utilization:76}}},
@@ -115,14 +135,14 @@ async function main() {
   assert.doesNotMatch(list.textContent,/Long window/);
   assert.doesNotMatch(cards()[1].textContent,/5 hours/);
   assert.match(cards()[2].textContent,/Selected/);
-  assert.equal(element('routing-mode').textContent,'Tier priority · Weekly priority 24h','default mode uses tiers');
+  assert.equal(element('routing-mode').textContent,'Smart Routing');
   assert.equal(element('health').textContent,'3/4 fresh');
-  assert.match(element('activity').textContent,/Weekly quota resets soon/);
-  assert.doesNotMatch(element('activity').textContent,/within 12 hours/);
+  assert.match(element('activity').textContent,/Reset fallback/);
+  assert.equal(list.findAll('.forecast').length,0,'no estimate invented for missing data');
   assert.doesNotMatch(cards()[2].textContent,/Quota usable|Last offered/);
   assert.match(list.textContent,/Timer not started/);
   assert.match(list.textContent,/Warmup waiting · this account is busy/);
-  assert.match(cards()[3].textContent,/Warmup skipped · account identity unclear/);
+  assert.doesNotMatch(cards()[3].textContent,/Warmup skipped · account identity unclear/);
   assert.doesNotMatch(cards()[0].textContent,/Timer not started/,'stale evidence never gets the idle label');
   const timersShown = list.findAll('.quota-caption').filter(c=>c.getAttribute('role')==='timer');
   assert.deepEqual(timersShown.map(c=>[c.textContent,c.getAttribute('aria-label')]),[
@@ -148,7 +168,7 @@ async function main() {
   const current = {availability:'ready', quota:{...quota,model_windows:{}}};
   const recovery = {...populated, accounts:[
     {...current, id:'checking', routing_status:'checking'},
-    {...current, id:'trial', routing_status:'trial_ready', five_hour_idle:true, warmup_status:'awaiting_idle'},
+    {...current, id:'trial', routing_status:'trial_ready', five_hour_idle:true},
     {...current, id:'running', routing_status:'trial_running'},
     {...current, id:'login', routing_status:'sign_in'},
     {...current, id:'blocked', routing_status:'unavailable', five_hour_idle:true, warmup_status:'credential_unavailable'},
@@ -159,9 +179,21 @@ async function main() {
     {...current, id:'also-cooling', routing_status:'cooldown', routing_until:after(40), five_hour_idle:true, warmup_status:'account_cooldown', warmup_cooldown_until:after(40)},
     {...current, id:'busy', routing_status:'checking', five_hour_idle:true, warmup_status:'traffic_in_flight'},
     {...current, id:'attempted', five_hour_idle:true, warmup_status:'already_attempted'},
+    {...current, id:'queued', five_hour_idle:true, warmup_status:'pending'},
     {...current, id:'persistent-check', five_hour_idle:true, warmup_status:'cpa_unavailable'},
     {...current, id:'idle-check', five_hour_idle:true, warmup_status:'awaiting_idle'},
+    {...current,id:'stale-sent',availability:'stale',warmup_status:'sent'},
+    {...current,id:'no-snapshot',quota:undefined,warmup_status:'checking'},
+    {...current,id:'failed-sent',last_error:'quota_http_503',warmup_status:'sent'},
+    {...current,id:'provider-login',last_error:'quota_http_401',warmup_status:'checking'},
+    {...current,id:'weekly-idle',five_hour_idle:true,warmup_status:'quota_blocked',availability:'exhausted',quota:{...current.quota,seven_day:{utilization:100,resets_at:after(60)}}},
     {...current, id:'five-empty', availability:'exhausted', quota:{...current.quota, five_hour:{utilization:100,resets_at:after(40)}}, routing_status:'cooldown', routing_until:after(40)},
+    {...current, id:'both-empty', availability:'exhausted', quota:{...current.quota, five_hour:{utilization:101,resets_at:after(40)}, seven_day:{utilization:100,resets_at:after(60)}}},
+    ...['stale','reset_pending_refresh','unknown'].map(availability=>({...current,id:'edge-'+availability,availability,quota:{...current.quota,five_hour:{utilization:100,resets_at:after(40)},seven_day:{utilization:100,resets_at:after(60)}}})),
+    {...current,id:'edge-failed',availability:'exhausted',last_error:'quota_http_503',quota:{...current.quota,five_hour:{utilization:100,resets_at:after(40)}}},
+    {...current,id:'edge-elapsed',availability:'exhausted',quota:{...current.quota,five_hour:{utilization:100,resets_at:after(-1)},seven_day:{utilization:100,resets_at:after(-1)}}},
+    {...current,id:'edge-monthly',availability:'exhausted',quota:{five_hour_absent:true,seven_day:{utilization:100,resets_at:after(60)}}},
+    {...current,id:'edge-free',availability:'exhausted',free_plan_excluded:true,quota:{...current.quota,five_hour:{utilization:100,resets_at:after(40)}}},
     {...current, id:'weekly-empty', availability:'exhausted', quota:{...current.quota, seven_day:{utilization:100,resets_at:after(60)}}, five_hour_idle:true, warmup_status:'account_cooldown', warmup_cooldown_until:after(40)},
     {...current, id:'login-empty', availability:'exhausted', routing_status:'sign_in'},
     {...populated.accounts[0], id:'exhausted-warmup', routing_status:'cooldown', routing_until:after(40), warmup_status:'quota_blocked', availability:'exhausted', quota:{...populated.accounts[0].quota, seven_day:{utilization:100,resets_at:after(60)}}},
@@ -179,13 +211,22 @@ async function main() {
     assert.ok(guide.toLowerCase().includes(label.toLowerCase()) && docs.toLowerCase().includes(label.toLowerCase()));
   }
   assert.doesNotMatch(card('unknown-code').textContent,/Routing|unexpected status/);
-  assert.doesNotMatch(card('attempted').textContent,/warmup/i);
+  assert.match(card('attempted').textContent,/Warmup already tried for this idle period/);
+  assert.match(card('queued').textContent,/Warmup queued · starting soon/);
   assert.match(card('busy').textContent,/Routing · Checking recovery.*Warmup waiting · this account is busy/);
-  assert.doesNotMatch(card('idle-check').textContent,/Warmup waiting|Warmup delayed/);
+  assert.match(card('idle-check').textContent,/Warmup waiting · confirming the timer is idle/);
+  assert.doesNotMatch(card('idle-check').textContent,/Warmup delayed/);
+  assert.match(card('weekly-idle').textContent,/Timer not started · waits for weekly reset/);
+  assert.equal((card('weekly-idle').textContent.match(/Weekly quota exhausted/g)||[]).length,1);
+  assert.doesNotMatch(card('idle-check').textContent,/waits for weekly reset/);
+  for (const id of ['stale-sent','no-snapshot','failed-sent','provider-login','weekly-idle']) assert.doesNotMatch(card(id).textContent,/Warmup (sent|checking|waiting)/);
+  assert.match(card('provider-login').textContent,/Quota check failed · Sign in to the provider again/);
+  assert.match(card('weekly-idle').textContent,/Weekly quota exhausted · waiting for weekly reset and a fresh quota check/);
+  assert.doesNotMatch(card('five-empty').textContent,/Weekly quota exhausted/);
   assert.match(card('persistent-check').textContent,/Warmup delayed · Check CPA access and account status/);
   assert.doesNotMatch(list.textContent,/Warmup waiting · router check/);
   assert.match(card('login-empty').textContent,/Sign-in required/);
-  assert.doesNotMatch(list.textContent,/Warmup queued|previous attempt before upgrade/);
+  assert.doesNotMatch(list.textContent,/previous attempt before upgrade/);
   assert.equal(element('activity-count').textContent,'','routing waits are not recorded as failures');
   const exhaustedWarmup = cards().find(card=>card.dataset.accountId==='exhausted-warmup');
   assert.equal(exhaustedWarmup.dataset.exhausted,'true');
@@ -212,6 +253,32 @@ async function main() {
   assert.ok(card('login') && card('cooling') && !card('exhausted-warmup'), 'quota filters do not infer CPA eligibility');
   element('filter-exhausted').click();
   assert.ok(card('exhausted-warmup') && !card('cooling'));
+  const attentionFilter = element('filter-attention');
+  attentionFilter.click();
+  const attention = cards().map(c=>c.dataset.accountId).sort();
+  const wanted = recovery.accounts.filter(a=>a.last_error || ['sign_in','unavailable'].includes(a.routing_status)).map(a=>a.id).sort();
+  assert.deepEqual(attention, wanted);
+  for (const id of ['login','blocked','provider-login','login-empty']) assert.ok(attention.includes(id), id + ' needs attention');
+  for (const id of ['cooling','checking','trial','five-empty','weekly-empty','unknown-code']) assert.ok(!attention.includes(id), id + ' is not a problem');
+  for (const c of cards()) assert.match(c.textContent, /Sign-in required|Unavailable in CPA|Quota check failed/, 'every listed row says why');
+  assert.equal(attentionFilter.getAttribute('aria-label'),'Needs attention (' + wanted.length + ')');
+  assert.equal(attentionFilter.getAttribute('aria-pressed'),'true');
+  const fiveFilter = element('filter-five-exhausted'), weeklyFilter = element('filter-weekly-exhausted');
+  fiveFilter.click();
+  assert.deepEqual(cardIds(), ['both-empty','five-empty']);
+  assert.equal(fiveFilter.getAttribute('aria-label'),'5h exhausted (2)');
+  assert.equal(fiveFilter.getAttribute('aria-pressed'),'true');
+  weeklyFilter.click();
+  assert.deepEqual(cardIds(), ['both-empty','exhausted-warmup','weekly-empty','weekly-idle']);
+  assert.equal(weeklyFilter.getAttribute('aria-label'),'Weekly exhausted (4)');
+  element('search').value='both'; element('search').handlers.input();
+  assert.equal(fiveFilter.getAttribute('aria-label'),'5h exhausted (1)');
+  assert.equal(weeklyFilter.getAttribute('aria-label'),'Weekly exhausted (1)');
+  assert.deepEqual(cardIds(), ['both-empty']);
+  element('search').value='edge'; element('search').handlers.input();
+  assert.match(list.textContent,/No accounts match this search and filter/);
+  assert.equal(weeklyFilter.getAttribute('aria-label'),'Weekly exhausted (0)');
+  element('search').value=''; element('search').handlers.input();
   element('filter-all').click();
   helpButton.click();help.close();
   assert.equal(requests.length,3,'routing status, help and filters use only the existing snapshot');
@@ -224,22 +291,25 @@ async function main() {
     {id:'codex-aabb1234-other@example.test-free.json', email:'user-name@googlemail.com', availability:'ready', free_plan_excluded:true, priority:20, quota:{plan_type:'free',five_hour_absent:true,seven_day:{utilization:0,resets_at:after(1440)}}, routing_status:'cooldown', routing_until:after(40), warmup_status:'refused'},
   ]};
   element('refresh').click();requests[3].resolve({ok:true,status:200,json:async()=>named});await tick();
-  assert.deepEqual(list.findAll('h3').map(title=>title.textContent), ['user-name@gmail.com','alex+work@example.test','alex+work@example.test','codex-12345678-non-email.json']);
-  assert.deepEqual(list.findAll('h2').map(title=>title.textContent), ['Tier 1 (Priority 20)','Tier 2 (Priority 10)','Tier 3 (Priority 0)','Tier unknown']);
-  assert.match(cards()[2].children[0].textContent,/Plus/);
-  assert.match(cards()[0].children[0].textContent,/Free/);
+  assert.deepEqual(list.findAll('h3').map(title=>title.textContent), ['alex+work@example.test','alex+work@example.test','codex-12345678-non-email.json','user-name@gmail.com']);
+  assert.deepEqual(cardIds(),named.accounts.map(a=>a.id),'stable ID breaks ties between equal display names');
+  assert.equal(list.findAll('h2').length,0);
+  const exhaustedAccount = card(named.accounts[0].id);
+  assert.match(exhaustedAccount.children[0].textContent,/Plus/);
+  assert.match(card(named.accounts[3].id).children[0].textContent,/Free/);
   assert.ok(cards().every(card=>!card.textContent.includes('Priority')));
-  assert.match(list.textContent,/19m/);
   assert.match(cards()[1].textContent,/Warmup couldn’t start timer · request refused/);
-  assert.match(cards()[2].textContent,/19m/,'confirmed warmup still shows the normal reset timer');
-  assert.doesNotMatch(cards()[2].textContent,/warmup/i,'confirmed warmup does not add a notice');
-  assert.doesNotMatch(cards()[2].textContent,/Other quota limit reached/);
-  assert.match(cards()[2].textContent,/gpt-example quota limit reached/);
-  assert.equal(cards()[2].dataset.exhausted,'true');
-  assert.equal(cards()[2].findAll('span').find(el=>el.className==='quota-alert').attributes['aria-label'],'Quota exhausted');
-  assert.doesNotMatch(cards()[2].textContent,/Quota exhausted/);
+  assert.match(exhaustedAccount.textContent,/19m/,'confirmed warmup still shows the normal reset timer');
+  assert.doesNotMatch(exhaustedAccount.textContent,/warmup/i,'confirmed warmup does not add a notice');
+  assert.doesNotMatch(exhaustedAccount.textContent,/Other quota limit reached/);
+  assert.match(exhaustedAccount.textContent,/gpt-example quota limit reached/);
+  assert.equal(exhaustedAccount.dataset.exhausted,'true');
+  assert.equal(exhaustedAccount.querySelector('.quota-alert').attributes['aria-label'],'Quota exhausted');
+  assert.doesNotMatch(exhaustedAccount.textContent,/Quota exhausted/);
   const filters = ['all','available','exhausted','free'].map(name=>element('filter-'+name));
   assert.deepEqual(filters.map(el=>el.getAttribute('aria-label')), ['All (4)','Available (1)','Exhausted (1)','Free (1)']);
+  assert.equal(fiveFilter.getAttribute('aria-label'),'5h exhausted (0)','model-only exhaustion is not a general 5h block');
+  assert.equal(weeklyFilter.getAttribute('aria-label'),'Weekly exhausted (0)','model-only exhaustion is not a general weekly block');
   const savedRequests = requests.length;
   filters[3].click();
   assert.equal(filters[3].getAttribute('aria-pressed'),'true');
@@ -250,7 +320,7 @@ async function main() {
   assert.doesNotMatch(list.textContent,/Routing ·|On hold|Warmup couldn’t/);
   filters[2].click();
   assert.deepEqual(cardIds(),[named.accounts[0].id]);
-  assert.equal(list.findAll('h2')[0].textContent,'Tier 3 (Priority 0)','filters do not renumber tiers');
+  assert.equal(list.findAll('h2').length,0);
   filters[1].click();
   assert.deepEqual(cardIds(),[named.accounts[1].id]);
   element('search').value='gMaIL'; element('search').handlers.input();
@@ -260,7 +330,7 @@ async function main() {
   element('search').value=''; element('search').handlers.input();
   filters[0].click(); assert.equal(cards().length,4);
   assert.equal(requests.length,savedRequests,'account filters must only read cached data');
-  const history={...named.history,decisions:[...named.history.decisions,...Array.from({length:7},(_,i)=>({model:'another-model',sequence:i+2,at:after(i),decision:{reason:`fixture_reason_${i===6?5:i}`}}))],incidents:[{kind:'quota',code:'quota_http_503',at:after(-2),last_at:after(8),sequence:1,account:named.accounts[0].id}]};
+  const history={...named.history,decisions:[...named.history.decisions,...Array.from({length:7},(_,i)=>({model:'another-model',sequence:i+2,at:after(i),decision:{reason:['smart_forecast','smart_reset','smart_capacity','smart_stable','smart_overload','smart_outside','smart_outside'][i]}}))],incidents:[{kind:'quota',code:'quota_http_503',at:after(-2),last_at:after(8),sequence:1,account:named.accounts[0].id}]};
   element('refresh').click();requests[4].resolve({ok:true,status:200,json:async()=>({...named,history})});await tick();
   assert.equal(list.findAll('details').length,0,'refresh does not reintroduce Details');
   const activity=element('activity');
@@ -359,38 +429,123 @@ async function main() {
     latest().resolve({ok:status===200, status, json:async()=>result});
     await tick();
   };
+  reset().click();await reply({code:'ready',available_count:1,ticket:'delayed-reset'});
+  element('reset-confirm').click();await reply({code:'reset',confirmed_at:after(-0.5)});
+  const postCount = requests.filter(r => r.options.method === 'POST').length;
+  const waiting = {...resetView.accounts[0],availability:'exhausted',reset_checking:true,can_check_resets:false};
+  await reply({...resetView,accounts:[waiting]});
+  assert.match(element('reset-message').textContent,/Reset confirmed · Checking quota/);
+  assert.match(list.textContent,/Reset confirmed · Checking quota/);
+  assert.equal(list.findAll('button').length,0,'no second reset while waiting');
+  element('filter-exhausted').click();assert.equal(cards().length,1);
+  element('refresh').click();await reply({...resetView,accounts:[{...resetView.accounts[0],quota:{...quota,read_at:after(-0.1)}}]});
+  assert.match(element('reset-message').textContent,/Quota is available again/);
+  assert.equal(cards().length,0,'account leaves Exhausted only on updated quota');
+  element('reset-close').click();element('filter-all').click();
+  assert.equal(requests.filter(r => r.options.method === 'POST').length,postCount);
   const priorityView = {...resetView, accounts:resetView.accounts.map((a,i)=>({...a,priority_key:i!==2?'key-'+a.auth_index:undefined})),
     history:{...snapshot.history,decisions:[{model:'demo', at:after(-2), decision:{auth_id:'empty.json',reason:'manual_priority',candidates:[{auth_id:'empty.json'}]}}]}};
   element('refresh').click();await reply(priorityView);
   assert.equal(notice.hidden,true);
   assert.equal(list.findAll('.priority-pin').length,0,'unsupported monitor has no pins');
-  const across = {...priorityView,routing_mode:'earliest_reset',selection_policy:'earliest_reset',
-    accounts:priorityView.accounts.map((a,i)=>({...a,priority:[20,0,10][i]})),
-    history:{...snapshot.history,decisions:['earliest_reset','usable_unknown_reset','quota_unknown_delegate'].map((reason,i)=>({
-      model:'demo',at:after(-i),decision:{reason,auth_id:i===2?'':'empty.json',candidates:[{auth_id:'empty.json'}]},
+  const smart = {...priorityView, usage:{completed:12,failed:2,input_tokens:900,cached_tokens:300,output_tokens:80},
+    manual_priority:{revision:'one'},
+    accounts:priorityView.accounts.map((a,i)=>({...a,priority:[20,0,10][i],smart:[
+      {status:'observed',window:'5h',rate:4,confidence:'medium',exhaustion_at:after(40),reserved:2},
+      {status:'learning'}, {status:'quiet'},
+    ][i]})),
+    history:{...snapshot.history,decisions:['smart_forecast','smart_reset','smart_capacity','smart_stable','quota_unknown_delegate','no_usable_quota','smart_overload'].map((reason,i)=>({
+      model:'demo',at:after(-i),decision:{reason,auth_id:i===4 || i===5 ? '' : 'empty.json',candidates:[]},
     }))}};
-  element('refresh').click();await reply(across);
-  assert.equal(element('routing-mode').textContent,'Earliest reset');
+  element('refresh').click();await reply(smart);
+  assert.equal(element('routing-mode').textContent,'Smart Routing');
   assert.equal(element('long-window').textContent,'Weekly left');
-  assert.doesNotMatch(element('health').textContent,/Weekly reset priority/);
-  assert.deepEqual(list.findAll('h2').map(title=>title.textContent),['Tier 1','Tier 2','Tier 3']);
-  assert.deepEqual(cardIds(),['first.json','unknown.json','empty.json'],'tier order stays independent of the selected account');
+  assert.equal(list.findAll('h2').length,0);
+  assert.deepEqual(cardIds(),['empty.json','first.json','unknown.json'],'account names, not priority or estimates, determine order');
   assert.match(card('empty.json').textContent,/Selected/);
-  assert.doesNotMatch(list.textContent,/priority/i);
-  assert.ok(list.findAll('h2').every(h=>h.className!=='sr-only'));
-  assert.match(activity.textContent,/Earliest five-hour reset across all tiers/);
-  assert.match(activity.textContent,/Usable quota; reset time unknown/);
+  const estimate = id => card(id)?.querySelector('.forecast')?.textContent;
+  assert.equal(estimate('empty.json'),'Learning');
+  assert.equal(estimate('unknown.json'),'Quiet · No quota use observed');
+  assert.equal(estimate('first.json'),'Observed · 5h: 4 pts/hour · Est. empty at ' + retryTime + ' · medium confidence · 2 reserved');
+  assert.ok(reset() && pin('first.json'),'actions remain separate from estimates');
+  assert.equal(ids.has('usage'),false,'dashboard does not render CPA totals from the monitor response');
+  assert.match(activity.textContent,/Forecast favors this account.*Reset fallback.*Room for pending requests.*Kept the current account/);
   assert.match(activity.textContent,/CPA decided.*Quota unknown; delegated to CPA/);
-  assert.doesNotMatch(activity.textContent,/highest usable tier|quota_unknown_delegate/);
-  element('refresh').click();await reply({...across,selection_policy:'near_weekly_reset_then_earliest_reset',weekly_reset_priority_hours:1});
-  assert.equal(element('routing-mode').textContent,'Earliest reset · Weekly priority 1h');
+  assert.match(activity.children[5].textContent,/No pick.*No observed usable quota/);
+  assert.doesNotMatch(activity.children[5].textContent,/CPA decided/);
+  element('activity-more').click();
+  assert.match(activity.textContent,/Preferred another account after a recent upstream error/);
+  element('activity-more').click();
+  assert.doesNotMatch(activity.textContent,/smart_|quota_unknown_delegate/);
+  const beforeFilters = latest();
   element('search').value='empty';filters[1].click();
-  assert.deepEqual(list.findAll('h2').map(h=>h.textContent),['Tier 3'],'search and filters preserve tier numbers');
+  assert.deepEqual(cardIds(),['empty.json']);
+  assert.equal(latest(),beforeFilters);
   element('search').value='';filters[0].click();
-  const automatic = {...priorityView,routing_mode:'tier_priority',manual_priority:{revision:'one'}};
+  element('refresh').click();await reply({...smart, usage:{completed:0}, accounts:smart.accounts.map((a,i)=>({...a,smart:[
+    {status:'unavailable',rate:4,window:'5h'}, {status:'observed',window:'weekly',rate:0.005,exhaustion_at:after(-1)},
+    {status:'observed',window:'<not a window>',confidence:'<unknown>',rate:100,exhaustion_at:'invalid',reserved:-1},
+  ][i]}))});
+  assert.equal(estimate('first.json'),'Estimate unavailable');
+  assert.equal(estimate('empty.json'),'Observed · Weekly: ' + (0.005).toLocaleString() + ' pts/hour');
+  assert.equal(estimate('unknown.json'),'Observed','bad or absent fields do not become estimates');
+  assert.match(card('empty.json').textContent,/Selected/,'selection survives missing candidate details');
+  const comparison = {
+    basis:'outside', horizon_minutes:90,
+    selected:{auth_id:'empty.json',five_left:65,weekly_left:23,reset_at:after(141),exhaustion_at:after(-25),rate:52.2,window:'5h',confidence:'high'},
+    alternative:{auth_id:'first.json',five_left:93,weekly_left:56,reset_at:after(-39)},
+  };
+  const pick = (basis, reason, change={}, model='demo') => ({model, at:after(-100), decision:{
+    auth_id:change.selected?.auth_id || 'empty.json', reason, comparison:{...comparison, basis, ...change},
+  }});
+  const picks = [
+    pick('outside','smart_outside'),
+    pick('outside','smart_outside',{alternative:{...comparison.alternative,weekly_left:50}}),
+    pick('deadline','smart_forecast'),
+    pick('deadline','smart_reset',{selected:comparison.alternative,alternative:comparison.selected}),
+    pick('gain','smart_forecast'),
+    pick('capacity','smart_capacity',{alternative:{auth_id:'former.json',weekly_left:0.02,tight:true}}),
+    pick('stable','smart_stable'), pick('overload','smart_overload'), pick('tie','smart_reset'), pick('manual','manual_priority'),
+    pick('pin','smart_reset',{alternative:null,horizon_minutes:undefined}),
+    pick('only','smart_reset',{alternative:null,horizon_minutes:undefined,selected:{auth_id:'empty.json',weekly_left:42}},'other'),
+  ];
+  const recorded = {...smart, history:{...smart.history,decisions:picks}};
+  element('refresh').click();await reply(recorded);
+  const atPick = () => card('empty.json').querySelector('.pick-comparison');
+  const saved = atPick().textContent;
+  assert.equal(list.findAll('.pick-comparison').length,1);
+  assert.equal(activity.firstChild.querySelector('.pick-comparison').textContent,saved);
+  assert.match(saved,/At pick · Faster quota drop in a close call · 90 min simulation/);
+  assert.deepEqual(atPick().findAll('dt').map(n=>n.textContent),['Selected','Alternative']);
+  assert.match(saved,/5h 65% left · Weekly 23% left · Reset in 241 min · Est. empty in 75 min/);
+  assert.ok(saved.includes('5h: ' + (52.2).toLocaleString() + ' pts/hour · high confidence'));
+  assert.match(saved,/first.json · 5h 93% left · Weekly 56% left · Reset in 61 min · No reliable estimate/);
+  assert.doesNotMatch(saved,/4 pts\/hour|40 min|smart_|Invalid Date|NaN/);
+  assert.match(activity.children[1].textContent,/Weekly 50% left/,'different comparisons never collapse into one');
+  assert.match(activity.textContent,/Estimated to run out sooner.*Nearest known reset.*Expected to fit more requests/);
+  assert.match(activity.textContent,/Room for pending requests.*former.json · Weekly <0.1% left · No reliable estimate · Little room after pending work/);
+  element('activity-more').click();
+  assert.match(activity.textContent,/Kept the current account.*At pick · Preferred another account after a recent upstream error.*Account ID broke the tie.*Manual priority.*Pinned by the caller.*Only eligible account/);
+  element('activity-more').click();
+  const lastRead = latest();
+  element('search').value='empty';element('search').handlers.input();
+  assert.deepEqual(cardIds(),['empty.json']);
+  assert.equal(atPick().textContent,saved,'search cannot change the alternative');
+  filters[2].click();assert.equal(list.findAll('.pick-comparison').length,0);
+  assert.equal(activity.firstChild.querySelector('.pick-comparison').textContent,saved);
+  filters[0].click();element('search').value='';
+  const model = element('model');
+  model.value='other';model.handlers.change();
+  assert.match(atPick().textContent,/Only eligible account.*Weekly 42% left/);
+  assert.doesNotMatch(atPick().textContent,/Alternative|simulation|5h|Reset in|Est. empty/);
+  assert.equal(activity.children.length,1);
+  model.value='';model.handlers.change();
+  assert.equal(latest(),lastRead,'comparisons, filtering and expansion only use saved history');
+  element('refresh').click();await reply({...recorded,server_time:after(200),accounts:recorded.accounts.map(a=>({...a,quota:{},smart:null}))});
+  assert.equal(atPick().textContent,saved,'neither new quota nor elapsed time changes an earlier pick');
+  console.log('PASS monitor: at-pick comparisons, reasons, model and account filters');
+  const automatic = {...priorityView,manual_priority:{revision:'one'}};
   element('refresh').click();await reply(automatic);
-  assert.equal(element('routing-mode').textContent,'Tier priority');
-  assert.doesNotMatch(element('health').textContent,/Weekly reset priority/);
   assert.equal(notice.hidden,true,'automatic mode has no notice');
   assert.equal(list.findAll('.priority-pin').length,2);
   assert.equal(pin('unknown.json'),undefined);
@@ -470,7 +625,7 @@ async function main() {
   pin('first.json').click();await reply({},403);
   assert.equal(element('private').hidden,true);
   assert.equal(message.textContent,'');
-  submit('secret');await reply(active);
+  submit('secret');await reply({...active,usage:smart.usage});
   resume.click();const logoutWrite = latest();element('signout').click();
   await reply({ok:true});
   assert.equal(latest(),logoutWrite,'late POST response does not restart polling');
@@ -479,7 +634,7 @@ async function main() {
   assert.equal(element('priority-name').textContent,'');
   assert.equal(detail.textContent,'');
   assert.equal(writes,0);
-  console.log('PASS monitor: routing modes, weekly override, manual priority eligibility, set, replace, pause, clear, history, stale data, errors and logout');
+  console.log('PASS monitor: Smart Routing, estimates, manual priority eligibility, set, replace, pause, clear, history, stale data, errors and logout');
 }
 
 async function routingOrder() {
@@ -490,29 +645,19 @@ async function routingOrder() {
     {id:'bravo.json', auth_index:'bravo', priority:20}, {id:'alpha-old-id', auth_index:'alpha', priority:20},
     {id:'delta.json', priority:10}, {id:'charlie.json', priority:10}, {id:'echo.json', priority:10},
   ];
-  const board = {members:[{kind:'provider', priority:30}, ...accounts.map(a => {
-    const name = a.id === 'alpha-old-id' ? 'alpha.json' : a.id;
-    return {kind:'credential', id:name, name, key:'credential:'+name, priority:a.priority, weights:[{auth_index:a.auth_index}]};
-  })]};
-  const preferences = {preferences:{routing_card_order:{'credential:bravo.json':'1','credential:alpha.json':'2','credential:delta.json':'3'}}};
-  const control = {snapshot:0, offline:false};
+  let selectedIndex = 0;
   const reads = [];
-  const snapshot = () => ({server_time:'2026-01-01T00:00:00Z', state:'healthy', routing_mode:control.mode, accounts, history:{epoch:'one', incidents:[], decisions:[{
-    model:control.snapshot ? 'other-model' : 'first-model',
-    decision:{auth_id:accounts[control.snapshot].id, candidates:[{
-      auth_id:accounts[control.snapshot].id, priority:99, five_hour_reset:control.snapshot ? '2026-01-01T00:01:00Z' : '2026-01-01T04:00:00Z',
-    }]},
+  const snapshot = () => ({server_time:'2026-01-01T00:00:00Z', state:'healthy', routing_mode:'smart', accounts, history:{epoch:'one', incidents:[], decisions:[{
+    model:selectedIndex ? 'other-model' : 'first-model',
+    decision:{auth_id:accounts[selectedIndex].id, candidates:[{auth_id:accounts[selectedIndex].id}]},
   }]} });
   const context = {document, URL, AbortController, AbortSignal, location:{origin, pathname:consolePath+'/plugin-host/v0/resource/plugins/quota-first-router/monitor'},
     setTimeout:()=>1, clearTimeout(){}, localStorage:{getItem:()=>null}, matchMedia:()=>({addEventListener(){}}),
     async fetch(url,options) {
       const path = new URL(url,origin).pathname;
       reads.push(path);
-      if (path.endsWith('/monitor')) return {ok:true,json:async()=>snapshot()};
-      assert.equal(new URL(url).origin,origin);
-      assert.equal(options.headers,undefined,'the CPA management key must not be sent to Oh My CPA');
-      assert.equal(options.credentials,'same-origin');
-      return {ok:!control.offline, status:control.offline?503:200, json:async()=>path.endsWith('/preferences')?preferences:board};
+      assert.equal(options.headers.Authorization,'Bearer fixture-key');
+      return {ok:true,json:async()=>snapshot()};
     },
   };
   context.window=context; context.parent=context;
@@ -522,23 +667,146 @@ async function routingOrder() {
   await tick();
   const list=element('accounts'), order=()=>list.findAll('article').map(card=>card.dataset.accountId);
   const selected=()=>list.findAll('article').filter(card=>card.dataset.selected).map(card=>card.dataset.accountId);
-  assert.deepEqual(reads.slice(1),[consolePath+'/management/routing',consolePath+'/preferences']);
-  assert.deepEqual(list.findAll('h2').map(heading=>heading.textContent),['Tier 2 (Priority 20)','Tier 3 (Priority 10)'],'full Routing board determines tier numbering');
-  const expected=['bravo.json','alpha-old-id','delta.json','charlie.json','echo.json'];
-  assert.deepEqual(order(),expected,'saved cards first, followed by unranked accounts alphabetically');
+  const expected=['alpha-old-id','bravo.json','charlie.json','delta.json','echo.json'];
+  assert.deepEqual(order(),expected);
   assert.deepEqual(selected(),['bravo.json']);
   assert.equal(list.findAll('.badge')[0].textContent,'Selected');
-  control.snapshot=1; control.offline=true;
+  selectedIndex=1;
+  accounts[1].smart={status:'learning'};
+  accounts[1].priority=0;
   element('refresh').click();await tick();
-  assert.deepEqual(order(),expected,'a new pick, changed reset and console outage must not reorder cards');
+  assert.deepEqual(order(),expected,'a new pick, estimate and priority must not reorder cards');
   assert.deepEqual(selected(),['alpha-old-id']);
-  control.offline=false;
-  control.mode='earliest_reset';
-  preferences.preferences.routing_card_order['credential:alpha.json']='0';
-  element('refresh').click();await tick();
-  assert.deepEqual(order(),['alpha-old-id','bravo.json','delta.json','charlie.json','echo.json'],'refresh reads changes saved on the Routing page');
-  assert.deepEqual(list.findAll('h2').map(h=>h.textContent),['Tier 2','Tier 3'],'both modes follow the saved board');
-  console.log('PASS monitor: saved Routing order in both modes, stable tier numbers and Selected badge, and offline fallback');
+  const path='/v0/management/plugins/quota-first-router/monitor';
+  assert.deepEqual(reads,[path,path],'the hosted monitor does not read the Routing board or preferences');
+  console.log('PASS monitor: stable account order, Selected badge and no extra host reads');
 }
 
-main().then(routingOrder).catch(error=>{console.error(error);process.exitCode=1;});
+async function routingHistory() {
+  const ids = new Map(), element = id => { if (!ids.has(id)) ids.set(id,new Element()); return ids.get(id); };
+  const document = {hidden:false,documentElement:new Element(),createElement:tag=>new Element(tag),getElementById:element,addEventListener(){}};
+  const requests = [], timers = new Map();
+  let timerId = 0;
+  const context = {document, URL, AbortController, location:{origin:'https://fixture.test'}, localStorage:{getItem:()=>null}, matchMedia:()=>({addEventListener(){}}),
+    setTimeout(fn,delay){timers.set(++timerId,{fn,delay});return timerId;}, clearTimeout(id){timers.delete(id);},
+    fetch(url,options){return new Promise(resolve=>requests.push({url,options,resolve}));},
+  };
+  context.window=context; context.parent=context;
+  vm.runInNewContext(fs.readFileSync(require('node:path').join(__dirname,'../web/monitor.js'),'utf8'),context);
+  const latest = () => requests.at(-1), path = '/v0/management/plugins/quota-first-router/history';
+  const tick = () => new Promise(resolve=>setImmediate(resolve));
+  const deliver = async (request, body, status=200) => { request.resolve({ok:status===200,status,json:async()=>body}); await tick(); };
+  const at = '2026-03-01T10:00:00Z', sampled = '2026-03-01T09:55:00Z';
+  const snapshot = {server_time:at,state:'healthy',accounts:[{id:'private-id',email:'visible@googlemail.com'}],history:{epoch:'one',decisions:[],incidents:[]}};
+  const summary = {picks:12,switches:2,no_picks:3,failovers:1,failures:1,resets:2,early_refills:2};
+  const page = {persistent:true,dropped:2,oldest_at:sampled,summary,accounts:{active:'private-id',retired123:'retired-private-id'},next_before:44,events:[
+    {sequence:55,kind:'early_refill',at,account:'active',window:'five_hour',before_used:94,after_used:0,related_members:2},
+    {sequence:54,kind:'early_refill',at,account:'retired123',window:'weekly',before_used:0,after_used:0,related_members:0},
+    {sequence:53,kind:'early_refill',at,account:'active',window:'other',before_used:'94',after_used:null,related_members:-1},
+    {sequence:52,kind:'delivery',at,model:'gpt-example',account:'active',outcome:'forwarded',selection_ref:'selection-1'},
+    {sequence:51,kind:'delivery',at,account:'retired123',outcome:'empty_stream'},
+    {sequence:50,kind:'delivery',at,account:'active',outcome:'failed_before_output'},
+    {sequence:49,kind:'pick',at,model:'gpt-example',account:'active',from:'retired123',cause:'overload',reason:'gain',five_left:0.02,weekly_left:0,pending:0,eligible:2,candidates:[{account:'active',reason:'ready'},{account:'retired123',reason:'not_offered'},null,{account:'active',reason:'future_code'}],candidates_truncated:true},
+    {sequence:48,kind:'no_pick',at,model:'gpt-example',reason:'no_usable_quota',candidates:['exhausted','free_plan_excluded','disabled','identity_changed','pinned_elsewhere','unknown','stale','reset_pending_refresh'].map(reason=>({account:'active',reason}))},
+    {sequence:47,kind:'no_pick',at,model:'gpt-example',reason:'quota_unknown_delegate'},
+    {sequence:46,kind:'execution',at,account:'retired123',failed:true,status:503},
+    {sequence:45,kind:'execution',at,account:'active',failover:true,input_tokens:19513,output_tokens:21821,cached_tokens:12971},
+    {sequence:44,kind:'reset',at,account:'active',window:'weekly',left:12,sampled_at:sampled,reset_at:at,demand:{picks:4,selected:1,eligible:2,excluded:1,not_offered:1,unknown:0,partial:true}},
+    {sequence:43,kind:'delivery',at,account:'active',outcome:'interrupted'},
+    {sequence:42,kind:'pick',at,account:'active',reason:'smart_recovery'},
+  ]};
+  const open = element('open-history'), dialog = element('routing-history'), close = element('close-history');
+  const next = element('history-next'), events = element('history-events'), status = element('history-status'), retention = element('history-retention');
+  const login = async () => {
+    element('key').value='fixture-key';element('login').handlers.submit({preventDefault(){}});
+    await deliver(latest(),snapshot);
+  };
+  open.click();assert.equal(requests.length,0,'history does not fetch without access');
+  await login();
+  element('open-help').click();element('monitor-help').close();
+  assert.equal(requests.length,1,'login and help never preload history');
+  open.click();const abandoned = latest();open.click();next.click();
+  assert.equal(requests.length,2,'one history request at a time');
+  assert.equal(dialog.open,true);
+  assert.equal(abandoned.url,path);
+  assert.equal(abandoned.options.headers.Authorization,'Bearer fixture-key');
+  assert.equal(abandoned.options.cache,'no-store');
+  assert.equal(abandoned.options.credentials,'same-origin');
+  assert.equal(abandoned.options.redirect,'error');
+  dialog.handlers.cancel({preventDefault(){}});
+  assert.equal(abandoned.options.signal.aborted,true);
+  assert.equal(dialog.open,false);
+  assert.equal(open.focused,true);
+  open.click();
+  const first = latest();
+  await deliver(abandoned,{},403);
+  assert.equal(element('private').hidden,false,'late authorization error cannot close a new session');
+  await deliver(first,page);
+  assert.equal(next.hidden,false);
+  assert.equal(events.children.length,14);
+  assert.equal(events.findAll('time')[0].dateTime,at);
+  assert.match(events.children[0].textContent,/Early refill detected · visible@gmail\.com.*5h.*94% used → 0% used.*2 other members confirmed in the same window in the prior 10 minutes; not proof of a provider-wide refill.*when the router observed it/);
+  assert.match(events.children[1].textContent,/Weekly.*0% used → 0% used/);
+  assert.doesNotMatch(events.children[1].textContent,/other members/);
+  assert.match(events.children[2].textContent,/Unknown window.*use not reported → use not reported/);
+  assert.match(events.textContent,/Switched from Account retired1 to visible@gmail\.com.*gpt-example.*Switch cause: Recent upstream error for this model.*Expected to fit more requests.*5h <0\.1% left.*Weekly 0% left.*0 pending at pick.*2 eligible/);
+  assert.match(events.textContent,/No pick.*No observed usable quota.*No pick.*Quota unknown; delegated to CPA/);
+  assert.match(events.textContent,/Execution failed on Account retired1.*HTTP 503.*Failover to visible@gmail\.com.*After a failed execution on another account for the same request trace/);
+  assert.match(events.textContent,/Weekly window expired.*Last sample: 12% left.*Reset at/);
+  assert.match(events.textContent,/Account evidence: visible@gmail\.com: Quota usable.*Account retired1: Not offered by CPA.*Reason unknown.*Account evidence is incomplete/);
+  assert.match(events.textContent,/Quota exhausted.*Free plan excluded.*Account disabled.*Credential changed.*Pinned to another account.*Quota or eligibility unknown.*Quota observation is stale.*Reset passed; waiting for fresh quota/);
+  assert.match(events.textContent,/Account evidence not recorded; this does not show why an account was or was not offered/);
+  assert.match(events.textContent,/Sampled demand in 15 minutes before reset, across models: 4 picks.*1 selected.*2 eligible \(includes selected\).*1 excluded.*1 not offered.*0 unknown.*Partial evidence/);
+  assert.match(events.textContent,/Output forwarded.*Selection reference: selection-1.*Combo observation, not proof the client received output or of new usage.*Empty stream.*Failed before output.*Stream interrupted.*Preferred another account after recent capacity pressure/);
+  assert.doesNotMatch(events.textContent,/private-id|19513|21821|12971|wasted/i);
+  assert.match(element('history-summary').textContent,/12 picks.*2 same-model switches.*3 no picks.*1 failover.*1 execution failure.*2 window expiries.*2 early refills/);
+  assert.match(retention.textContent,/Up to 7 days.*Oldest event.*2 events dropped/);
+  const summaryText = element('history-summary').textContent;
+  element('refresh').click();await deliver(latest(),snapshot);
+  assert.equal(requests.filter(r=>r.url===path).length,2,'refresh does not poll history');
+  next.click(); const older = latest();next.click();
+  assert.equal(latest(),older);
+  assert.equal(older.url,path+'?before=44');
+  await deliver(older,{secret:'raw failure'},503);
+  assert.match(status.textContent,/HTTP 503/);
+  assert.equal(next.textContent,'Try again');
+  assert.equal(events.children.length,14,'pagination failure keeps the loaded page');
+  next.click();assert.equal(latest().url,older.url);
+  document.activeElement = next;
+  await deliver(latest(),{...page,next_before:44,events:[page.events.find(e=>e.sequence===44),{sequence:41,kind:'pick',at,account:'active'}]});
+  assert.equal(element('history-summary').textContent,summaryText,'retained summary does not sum overlapping pages');
+  assert.equal(events.children.length,15,'overlapping pages add no duplicates');
+  assert.equal(events.children.at(-1).focused,true,'paging moves focus to the first new event');
+  assert.equal(next.hidden,true,'a repeated cursor cannot be requested again');
+  const end = latest();next.click();assert.equal(latest(),end);
+  close.click();assert.equal(events.children.length,0,'closing clears private event data');
+  open.click();await deliver(latest(),{...page,persistent:false,storage_error:true,dropped:0,events:[],next_before:undefined});
+  assert.match(status.textContent,/No routing events recorded/);
+  assert.match(retention.textContent,/In-memory history.*Could not save history/);
+  close.click();open.click();
+  const last = latest();[...timers.values()].find(t=>t.delay===10000).fn();
+  assert.equal(last.options.signal.aborted,true);
+  await deliver(last,page);
+  assert.match(status.textContent,/timed out/);
+  assert.equal(events.children.length,0,'timed-out data is not displayed');
+  next.click();
+  const bodyPending = latest();let complete;
+  bodyPending.resolve({ok:true,status:200,json:()=>new Promise(resolve=>{complete=resolve;})});await tick();
+  element('signout').click();
+  assert.equal(bodyPending.options.signal.aborted,true);
+  complete(page);await tick();
+  assert.equal(dialog.open,false);
+  assert.equal(events.children.length,0);
+  assert.equal(element('history-summary').textContent,'');
+  await login();open.click();await deliver(latest(),{},401);
+  assert.equal(dialog.open,false);
+  assert.equal(element('private').hidden,true);
+  assert.match(element('connection').textContent,/Management access was rejected/);
+  await login();open.click();await deliver(latest(),page);
+  element('refresh').click();await deliver(latest(),{},403);
+  assert.equal(dialog.open,false,'denied monitor poll closes history too');
+  assert.equal(events.children.length,0,'denied monitor poll clears private history');
+  console.log('PASS monitor: on-demand history, event explanations, paging, retry, close, timeout and auth races');
+}
+
+main().then(routingOrder).then(routingHistory).catch(error=>{console.error(error);process.exitCode=1;});

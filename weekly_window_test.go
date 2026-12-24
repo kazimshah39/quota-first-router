@@ -1,72 +1,65 @@
 package main
 
 import (
-	"errors"
 	"testing"
 	"time"
 )
 
-func TestWeeklyPriorityHoursConfig(t *testing.T) {
+func TestSmartDeadlineFallback(t *testing.T) {
 	for _, tt := range []struct {
-		yaml string
-		want weeklyPriorityHours
+		name   string
+		change func(map[string]accountState)
+		want   string
 	}{
-		{"", 12}, {"1", 1}, {"6", 6}, {"24", 24}, {"48", 48},
-		{"0", 0}, {"-1", 0}, {"49", 0}, {"1.5", 0}, {"'12'", 0}, {"true", 0}, {"[12]", 0},
+		{"ignore sliding five-hour horizon", func(s map[string]accountState) {
+			setIdle(s, "a")
+		}, "b"},
+		{"idle still has weekly deadline", func(s map[string]accountState) {
+			setIdle(s, "a")
+			weeklyAt(s["a"], 15*time.Minute)
+		}, "a"},
+		{"confirmed weekly without five-hour window", func(s map[string]accountState) {
+			q := s["d"].Snapshot
+			q.FiveHour, q.FiveHourAbsent = nil, true
+			weeklyAt(s["d"], 5*time.Minute)
+		}, "d"},
+		{"weekly beyond old cutoff still beats missing", func(s map[string]accountState) {
+			for _, state := range s {
+				state.Snapshot.FiveHour.ResetsAt = nil
+			}
+			weeklyAt(s["d"], 72*time.Hour)
+		}, "d"},
+		{"idle and missing deadlines tie by ID", func(s map[string]accountState) {
+			s["a"].Snapshot.FiveHour.ResetsAt = nil
+			setIdle(s, "b")
+			setIdle(s, "d")
+		}, "a"},
+		{"equal across window types breaks by ID", func(s map[string]accountState) {
+			weeklyAt(s["d"], 10*time.Minute)
+		}, "a"},
+		{"equal weekly ignores secondary five-hour ordering", func(s map[string]accountState) {
+			weeklyAt(s["a"], 5*time.Minute)
+			weeklyAt(s["b"], 5*time.Minute)
+			s["a"].Snapshot.FiveHour.ResetsAt = ptrTime(testNow.Add(time.Hour))
+		}, "a"},
 	} {
-		t.Run(tt.yaml, func(t *testing.T) {
-			raw := "weekly_reset_priority: true\n"
-			if tt.yaml != "" {
-				raw += "weekly_reset_priority_hours: " + tt.yaml
-			}
-			cfg, err := decodeConfig([]byte(raw))
-			if tt.want == 0 {
-				if !errors.Is(err, errWeeklyPriorityHours) {
-					t.Fatalf("expected validation error, got %v", err)
-				}
-				return
-			}
-			if err != nil || cfg.WeeklyResetPriorityHours != tt.want || cfg.weeklyPriorityWindow() != time.Duration(tt.want)*time.Hour {
-				t.Fatalf("config = %+v, error = %v", cfg, err)
+		t.Run(tt.name, func(t *testing.T) {
+			s := map[string]accountState{"a": readyState(10, 90), "b": readyState(20, 20), "d": readyState(30, 10)}
+			tt.change(s)
+			r := fixtureRequest()
+			r.Candidates[0].Priority = -5
+			r.Candidates[0], r.Candidates[2] = r.Candidates[2], r.Candidates[0]
+			d := choose(r, s, testNow, ranking{maxAge: time.Minute})
+			if d.AuthID != tt.want || d.Reason != "smart_reset" {
+				t.Fatalf("got %+v; want %q", d, tt.want)
 			}
 		})
-	}
-	// Management PATCH uses null to remove the override and restore the default.
-	cfg, err := decodeConfig([]byte("weekly_reset_priority_hours: null\n"))
-	if err != nil || cfg.WeeklyResetPriorityHours != 12 || cfg.weeklyPriorityWindow() != 0 {
-		t.Fatalf("reset hours with switch off: %+v, %v", cfg, err)
 	}
 }
 
-func TestConfiguredWeeklyPriorityWindowSelection(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		cfg    string
-		until  time.Duration
-		winner string
-	}{
-		{"six-hour too soon", "weekly_reset_priority: true\nweekly_reset_priority_hours: 6", 8 * time.Hour, "a"},
-		{"24-hour within window", "weekly_reset_priority: true\nweekly_reset_priority_hours: 24", 8 * time.Hour, "d"},
-		{"24-hour exact boundary", "weekly_reset_priority: true\nweekly_reset_priority_hours: 24", 24 * time.Hour, "d"},
-		{"24-hour outside boundary", "weekly_reset_priority: true\nweekly_reset_priority_hours: 24", 24*time.Hour + time.Nanosecond, "a"},
-		{"switch off ignores number", "weekly_reset_priority_hours: 48", 8 * time.Hour, "a"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			cfg, err := decodeConfig([]byte(tt.cfg))
-			if err != nil {
-				t.Fatal(err)
-			}
-			e := newEngine(nil, nil, cfg)
-			e.now = func() time.Time { return testNow }
-			e.states = map[string]accountState{"a": readyState(20, 30), "b": readyState(120, 20), "d": readyState(240, 10)}
-			for _, state := range e.states {
-				state.Snapshot.Weekly.ResetsAt = ptrTime(testNow.Add(72 * time.Hour))
-				state.Snapshot.weeklyPriorityWindow = &state.Snapshot.Weekly
-			}
-			e.states["d"].Snapshot.Weekly.ResetsAt = ptrTime(testNow.Add(tt.until))
-			if got := e.pick(fixtureRequest()); !got.Handled || got.AuthID != tt.winner {
-				t.Fatalf("pick = %+v, want %q", got, tt.winner)
-			}
-		})
-	}
+func setIdle(states map[string]accountState, id string) {
+	s := states[id]
+	s.WarmupWindow.idleSince = testNow.Add(-time.Minute)
+	s.Snapshot.FiveHour.Utilization = ptrFloat(0)
+	states[id] = s
 }

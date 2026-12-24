@@ -110,17 +110,18 @@ def run_warmup_probe(mode, lifecycle, root, api, status, wait, messages, started
         raise AssertionError(f'CPA background model RPC did not return during {lifecycle} while upstream was stalled before headers')
 
 
+def check_smart(view):
+    assert view['routing_mode'] == view['selection_policy'] == 'smart', view
+    assert 'weekly_reset_priority' not in view and 'weekly_reset_priority_hours' not in view, view
+
+
 def run_manual_priority(api, status, wait, configure, resets, failures, messages, upstream_requests, errors):
-    weekly, tier, replacement, lower = 'a-later', 'b-sooner', 'c-third', 'd-backup'
+    automatic, replacement, lower = 'b-sooner', 'c-third', 'd-backup'
     path = BASE + '/manual-priority'
     files = json.loads(api('/v0/management/auth-files'))['files']
     indices = {f['name']: f['auth_index'] for f in files}
     assert set(indices) == {a + '.json' for a in resets} and len(set(indices.values())) == 4, indices
     expected = []
-
-    def check_mode(mode, policy):
-        for view in (status(), json.loads(api(BASE + '/monitor'))):
-            assert (view['routing_mode'], view['selection_policy']) == (mode, policy), view
 
     def monitor():
         view = json.loads(api(BASE + '/monitor'))
@@ -165,19 +166,16 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
 
     wait(lambda: PRIORITY_OTHER_MODEL in {m['id'] for m in json.loads(api('/v1/models', management=False))['data']},
          'manual priority fallback model registered')
-    # A is near its weekly reset, B wins the top tier, D resets first overall.
-    check_mode('tier_priority', 'tier_then_five_hour_reset')
+    check_smart(status())
+    check_smart(json.loads(api(BASE + '/monitor')))
     selected(None)
     _, rows = monitor()
-    assert rows[lower + '.json']['priority'] < rows[tier + '.json']['priority'], rows
+    assert rows[lower + '.json']['priority'] < rows[automatic + '.json']['priority'], rows
     assert all(rows[name].get('priority_key') for name in indices), rows
-    route(tier, 'earliest_five_hour_reset')
-    configure(routing_mode='earliest_reset', weekly_reset_priority=False)
-    check_mode('earliest_reset', 'earliest_reset')
-    route(lower, 'earliest_reset')
-    configure(weekly_reset_priority=True)
-    check_mode('earliest_reset', 'near_weekly_reset_then_earliest_reset')
-    route(weekly, 'near_weekly_reset')
+    assert all(row['smart']['status'] == 'learning' for row in rows.values()), 'no matched activity evidence'
+    route(automatic, 'smart_reset')
+    wait(lambda: status()['usage']['completed'] >= 1, 'reported local generation')
+    assert status()['usage']['output_tokens'] == 1, status()['usage']
 
     try:
         api(path, {'action': 'clear', 'revision': selected(None)}, management=False)
@@ -186,11 +184,17 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
         assert exc.code in (401, 403), exc.code
     change(lower, after_poll=True)
     route(lower, 'manual_priority')
-    configure(routing_mode='tier_priority', weekly_reset_priority=False)
-    check_mode('tier_priority', 'tier_then_five_hour_reset')
+    history = lambda: json.loads(api(BASE + '/history'))
+    wait(lambda: history()['summary']['completed'] >= 2, 'confirmed usage before reload')
+    saved = history()
+    assert saved['persistent'] and not saved['storage_error'] and saved['summary']['switches'] == 1, saved['summary']
+    configure()
+    restored = history()
+    assert restored['persistent'] and not restored['storage_error'] and restored['events'] == saved['events'], 'lost history on reload'
+    check_smart(status())
     selected(lower)
     # CPA excludes D for this model only. Falling back must not clear the choice.
-    route(tier, 'earliest_five_hour_reset', PRIORITY_OTHER_MODEL)
+    route(automatic, 'smart_reset', PRIORITY_OTHER_MODEL)
     route(lower, 'manual_priority')
     old_revision = selected(lower)
     change(replacement)
@@ -201,21 +205,19 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
         assert json.loads(exc.read())['code'] == 'stale_priority', exc.code
     route(replacement, 'manual_priority')
     change(None)
-    route(tier, 'earliest_five_hour_reset')
-    configure(weekly_reset_priority=True)
-    check_mode('tier_priority', 'near_weekly_reset_then_tier_then_five_hour_reset')
+    route(automatic, 'smart_reset')
+    configure()  # Restore one-minute polling before checking the 429 event.
     selected(None)
-    route(weekly, 'near_weekly_reset')
-
-    # The fourth configure restores 1m polling. Pin from the refreshed monitor.
     change(lower)
     failures.add(lower)
-    route(weekly, 'near_weekly_reset', retry_from=lower)
+    route(automatic, 'smart_reset', retry_from=lower)
     # The usage event must end the preference before the next quota poll.
     wait(lambda: 'auth_index' not in monitor()[0], 'manual priority ended after 429', timeout=8)
+    wait(lambda: history()['summary']['failovers'] == 1, 'reported same-trace failover after 429', timeout=8)
+    assert history()['summary']['failures'] == 1, 'failed execution not counted once'
     assert messages == [a for a, _ in expected] and not errors, (messages, errors)
     assert all(prompt in json.dumps(req['input']) for (_, prompt), req in zip(expected, upstream_requests, strict=True)), upstream_requests
-    print('PASS manual priority: tier and earliest reset with weekly off/on, choice survives mode switch, '
+    print('PASS manual priority: smart routing, choice survives reconfiguration, '
           'same-window poll, model fallback, replace, stale clear, clear, 429 retry and automatic end, no extra inference', flush=True)
 
 
@@ -223,19 +225,30 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--cpa', required=True)
     parser.add_argument('--library', required=True)
-    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade', 'timer-correction', 'traffic', 'priority'], help='Test warmup against the synthetic provider (priority requires the patched CPA and router)')
+    parser.add_argument('--warmup-probe', choices=['execute', 'execute_stream', 'verify', 'feature', 'idle-feature', 'safe-failure', 'upgrade', 'timer-correction', 'priority'], help='Test warmup against the synthetic provider (priority requires the patched CPA and router)')
     parser.add_argument('--probe-lifecycle', choices=['disable', 'reconfigure'], default='disable')
     parser.add_argument('--reset-credits', action='store_true', help='Test manual reset credits using only the synthetic provider')
     parser.add_argument('--early-recovery', action='store_true', help='Test weekly cooldown recovery using normal requests and the synthetic provider')
     parser.add_argument('--manual-priority', action='store_true', help='Test manual routing priority with the isolated synthetic provider')
+    parser.add_argument('--combo-library', help='Run the isolated Combo delivery-history fixture with this library')
+    parser.add_argument('--native-isolated', action='store_true', help='Run natively inside a Linux bubblewrap network namespace')
     args = parser.parse_args()
+    if args.combo_library and (args.warmup_probe or args.reset_credits or args.early_recovery or args.manual_priority):
+        parser.error('--combo-library runs separately')
     if args.manual_priority and (args.warmup_probe or args.reset_credits or args.early_recovery):
         parser.error('--manual-priority runs separately with warmup off')
     if args.early_recovery and (args.warmup_probe or args.reset_credits):
         parser.error('--early-recovery runs separately with warmup off and no manual reset')
-    if os.environ.get('QFR_ISOLATED') != '1':
+    if args.native_isolated and os.environ.get('QFR_NATIVE_CHILD') != '1':
+        from native_namespace_fixture import launch
+        launch(args)
+        return
+    if args.native_isolated:
+        from native_namespace_fixture import verify_namespace
+        verify_namespace()
+    if not args.native_isolated and os.environ.get('QFR_ISOLATED') != '1':
         root = Path(__file__).resolve().parents[1]
-        ui_fixture = os.environ.get('QFR_UI_FIXTURE') == '1' and not (args.warmup_probe or args.early_recovery or args.manual_priority)
+        ui_fixture = os.environ.get('QFR_UI_FIXTURE') == '1' and not (args.warmup_probe or args.early_recovery or args.manual_priority or args.combo_library)
         network = ['--network', 'bridge', '-p', '127.0.0.1:18319:18318', '-p', '127.0.0.1:18444:443'] if ui_fixture else ['--network', 'none']
         subprocess.run(['docker', 'run', '--rm', *network,
                         '-e', 'QFR_UI_FIXTURE=' + ('1' if ui_fixture else '0'),
@@ -244,14 +257,17 @@ def main():
                         '-v', f'{root}:/project:ro',
                         '-v', f'{Path(args.cpa).resolve()}:/cpa:ro',
                         '-v', f'{Path(args.library).resolve()}:/qfr-library.so:ro',
+                        *(['-v', f'{Path(args.combo_library).resolve()}:/combo-library.so:ro'] if args.combo_library else []),
                         '-w', '/project', IMAGE, 'python3', 'tests/host_integration.py',
                         '--cpa', '/cpa', '--library', '/qfr-library.so',
                         *(['--warmup-probe', args.warmup_probe, '--probe-lifecycle', args.probe_lifecycle]
                           if args.warmup_probe else []), *(['--reset-credits'] if args.reset_credits else []),
                         *(['--early-recovery'] if args.early_recovery else []),
-                        *(['--manual-priority'] if args.manual_priority else [])], check=True)
+                        *(['--manual-priority'] if args.manual_priority else []),
+                        *(['--combo-library', '/combo-library.so'] if args.combo_library else [])], check=True)
         return
-    accounts = {'a-later': [20, 120], 'b-sooner': [20, 20], 'c-third': [20, 60], 'd-backup': [10, 10]}
+    accounts = {'a-later': [20, 120], 'b-sooner': [20, 20], 'c-third': [20, 60], 'd-backup': [10, 180]}
+    backup_weekly_seconds = 28800
     exhausted = set()
     weekly = set()
     failures = set()
@@ -268,7 +284,6 @@ def main():
     probe_disconnected = threading.Event()
     upgrade = args.warmup_probe == 'upgrade'
     correction = args.warmup_probe == 'timer-correction'
-    traffic = args.warmup_probe == 'traffic'
     priority = args.warmup_probe == 'priority'
     normal_started, normal_release = threading.Event(), threading.Event()
     priority_a_release = threading.Event()
@@ -276,9 +291,9 @@ def main():
     priority_probe_arrived = priority_b_arrived = priority_probe_closed = None
     priority_probe_replied = threading.Event()
     priority_probe_disconnected = threading.Event()
-    warmup_e2e = upgrade or correction or traffic or priority or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
+    warmup_e2e = upgrade or correction or priority or args.warmup_probe in ('feature', 'idle-feature', 'safe-failure')
     safe_failure = args.warmup_probe == 'safe-failure'
-    already_idle = upgrade or correction or traffic or priority or args.warmup_probe in ('idle-feature', 'safe-failure')
+    already_idle = upgrade or correction or priority or args.warmup_probe in ('idle-feature', 'safe-failure')
     member_pair = upgrade or args.warmup_probe == 'feature'
     targets = {'a-later', 'b-sooner'} if member_pair else {'b-sooner'}
     workspaces = {a: 'shared-team' if member_pair and a in targets else a for a in accounts}
@@ -295,7 +310,7 @@ def main():
         # Re-reading the same window after a plugin reload must not extend it.
         manual_start = int(time.time())
         manual_resets = {a: manual_start + minutes * 60 for a, (_, minutes) in accounts.items()}
-    member_fixture = warmup_e2e or args.reset_credits or args.early_recovery or args.manual_priority
+    member_fixture = warmup_e2e or args.reset_credits or args.early_recovery or args.manual_priority or bool(args.combo_library)
     if member_fixture:
         tokens = {a: 'e30.' + base64.urlsafe_b64encode(json.dumps({'https://api.openai.com/auth': {
             'chatgpt_account_id': workspace, 'chatgpt_user_id': a}}).encode()).decode().rstrip('=') + '.fixture'
@@ -381,15 +396,16 @@ def main():
                     fixture_reset = now - 1 if already_idle else now + 5
                 reset = activated.get(account, fixture_reset if now < fixture_reset else now + 18000)
                 used = 60 if now < fixture_reset else 1 if account in activated else 0
-                traffic_account = (traffic or priority) and account == 'a-later'
-                if traffic_account:
+                control_account = priority and account == 'a-later'
+                if control_account:
                     used, reset = 20, fixture_reset + 1800
                 return self.send(200, {'plan_type': 'team' if account in targets else plan,
                     'credits': {'has_credits': False, 'unlimited': False},
                     'rate_limit': {'allowed': True, 'limit_reached': False,
                     'primary_window': {'used_percent': used, 'limit_window_seconds': 18000, 'reset_at': reset},
-                    'secondary_window': {'used_percent': 5 if account in targets or account in free_plans or traffic_account else 100,
-                                         'limit_window_seconds': 604800, 'reset_after_seconds': 86400}}})
+                    'secondary_window': {'used_percent': 5 if account in targets or account in free_plans or control_account else 100,
+                                         'limit_window_seconds': 604800,
+                                         'reset_after_seconds': 86400}}})
             return self.send(200, {'plan_type': plan,
                 **({'rate_limit_reset_credits': {'available_count': reset_bank.get(account, 0)}} if args.reset_credits else {}),
                 'rate_limit': {
@@ -400,7 +416,7 @@ def main():
                                    'reset_at': int(time.time()) + accounts[account][1] * 60},
                 'secondary_window': {'used_percent': 100 if account in weekly else 10,
                                      'limit_window_seconds': 604800,
-                                     **({'reset_at': int(time.time()) + 172800} if args.reset_credits else {'reset_after_seconds': 28800 if account == 'd-backup' else 172800})}}})
+                                     **({'reset_at': int(time.time()) + (backup_weekly_seconds if account == 'd-backup' else 172800)} if args.reset_credits or args.combo_library else {'reset_after_seconds': backup_weekly_seconds if account == 'd-backup' else 172800})}}})
 
         def do_POST(self):
             nonlocal quota_error, priority_probe_arrived, priority_b_arrived, priority_probe_closed
@@ -417,8 +433,8 @@ def main():
                 reset_calls.append(account)
                 assert reset_bank[account] == 1
                 reset_bank[account] = 0
+                # Leave the first usage response exhausted, as during propagation.
                 activated[account] = True
-                exhausted.discard(account)
                 return self.send(200, {'code': 'reset', 'windows_reset': 2})
             if self.path != '/backend-api/codex/responses':
                 errors.append('unexpected request path ' + self.path)
@@ -442,10 +458,6 @@ def main():
                 if account in failures:
                     return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'weekly fixture limit',
                                       'limit_window_minutes': 10080, 'resets_at': recovery_until}})
-            if traffic and 'QFR_HOLD_NORMAL' in text:
-                assert account == 'a-later', account
-                normal_started.set()
-                assert normal_release.wait(95), 'held synthetic request timed out'
             if priority and 'QFR_WAIT_FOR_WARMUP' in text:
                 assert account == 'b-sooner' and request['model'] == MODEL, (account, request)
                 priority_b_arrived = time.monotonic()
@@ -473,11 +485,10 @@ def main():
                         priority_probe_disconnected.set()
                         return
                     assert probe_release.wait(10), 'priority warmup fixture was never released'
-                if safe_failure or traffic:
+                if safe_failure:
                     probe_started.set()
                     probe_release.wait(8)
-                    if safe_failure:
-                        return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
+                    return self.send(429, {'error': {'type': 'usage_limit_reached', 'message': 'warmup-only failure', 'resets_at': int(time.time()) + 60}})
             if warmup_e2e and (not priority or '"ping"' in text):
                 activated[account] = int(time.time()) + 18000
             if 'QFR_CANCEL' in json.dumps(request.get('input')):
@@ -499,6 +510,7 @@ def main():
                 probe_release.wait(12)  # Fixture escape hatch if CPA cannot cancel or disable.
             if account in failures:
                 return self.send(failure_status, {'error': {'type': 'usage_limit_reached' if failure_status == 429 else 'server_error',  'message': 'fixture failure', 'limit_window_minutes': 300, 'resets_at': int(time.time()) + (3600 if args.reset_credits else 60)}})
+            empty_combo = bool(args.combo_library and 'QFR_COMBO_EMPTY' in text)
             response = {'id': 'resp_fixture', 'object': 'response', 'status': 'completed', 'model': request['model'] if priority or args.early_recovery or args.manual_priority else MODEL,
                         'output': [{'id': 'msg_fixture', 'type': 'message', 'role': 'assistant', 'status': 'completed',
                                     'content': [{'type': 'output_text', 'text': account, 'annotations': []}]}],
@@ -507,6 +519,9 @@ def main():
                 {'type': 'response.created', 'response': dict(response, status='in_progress', output=[])},
                 {'type': 'response.output_text.delta', 'output_index': 0, 'content_index': 0, 'delta': account},
                 {'type': 'response.completed', 'response': response}]
+            if empty_combo:
+                response['output'] = []
+                events = [events[0], events[-1]]
             chunks = [('data: ' + json.dumps(event) + '\n\n').encode() for event in events]
             if priority and 'QFR_PRIORITY_STREAM_' in text:
                 is_b = 'QFR_PRIORITY_STREAM_B' in text
@@ -534,21 +549,25 @@ def main():
         subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
                         '-keyout', str(key), '-out', str(cert), '-subj', '/CN=chatgpt.com',
                         '-addext', 'subjectAltName=DNS:chatgpt.com'], check=True, capture_output=True)
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 443), Fixture)
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0 if args.native_isolated else 443), Fixture)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         tls.load_cert_chain(cert, key)
         server.socket = tls.wrap_socket(server.socket, server_side=True)
         threading.Thread(target=server.serve_forever, daemon=True).start()
+        if args.native_isolated:
+            from native_namespace_fixture import start_proxy
+            proxy = start_proxy(server.server_address)
+            proxy_url = f'http://127.0.0.1:{proxy.server_port}'
         auths = root / 'auths'
         plugins = root / 'plugins'
         auths.mkdir()
         plugins.mkdir()
         warmup_state = root / 'warmup-state'
         journal = warmup_state / 'warmup-journal.json'
-        plugin_settings = ''
+        plugin_settings = f'      proxy_url: {proxy_url}\n' if args.native_isolated else ''
         if member_fixture:
             warmup_state.mkdir(mode=0o700)
-            plugin_settings = (f'      warmup_cpa_url: http://127.0.0.1:18318\n'
+            plugin_settings += (f'      warmup_cpa_url: http://127.0.0.1:18318\n'
                                f'      warmup_state_dir: {warmup_state}\n')
             files = {'cpa-management.key': 'synthetic-management-key'}
             if warmup_e2e:
@@ -561,10 +580,8 @@ def main():
                     saved[member_keys['b-sooner']] = {'claim': now - 120, 'attempted_at': now - 120,
                                                      'active_end': now + 10800, 'active_read': now - 60}
                 files.update({'warmup-attempts.lock': '', journal.name: json.dumps(saved)})
-            if args.early_recovery or args.manual_priority:
+            if args.early_recovery or args.manual_priority or args.combo_library:
                 plugin_settings += '      warmup_after_reset: false\n      poll_interval: 1m\n'
-            if args.manual_priority:
-                plugin_settings += '      weekly_reset_priority: false\n'
             for filename, value in files.items():
                 f = warmup_state / filename
                 f.touch(mode=0o600)
@@ -581,12 +598,18 @@ def main():
                 'type': 'codex', 'access_token': tokens[account], 'account_id': workspaces[account],
                 'email': account + '@example.invalid', 'expired': '2099-01-01T00:00:00Z',
                 'disabled': False, 'priority': tier,
+                **({'proxy_url': proxy_url} if args.native_isolated else {}),
                 **({'excluded_models': excluded} if excluded else {})}))
         (plugins / (PLUGIN + '.so')).write_bytes(Path(args.library).read_bytes())
-        subprocess.run(['gcc', '-shared', '-fPIC', '/project/tests/competing_scheduler.c', '-o', str(plugins / 'test-scheduler.so')], check=True)
+        if args.combo_library:
+            (plugins / 'cpa-combo-access.so').write_bytes(Path(args.combo_library).read_bytes())
+            from combo_history_fixture import start_fallback
+            fallback_server = start_fallback()
+        source_root = Path(__file__).resolve().parents[1]
+        subprocess.run(['gcc', '-shared', '-fPIC', str(source_root / 'tests/competing_scheduler.c'), '-o', str(plugins / 'test-scheduler.so')], check=True)
         if args.warmup_probe:
             subprocess.run(['gcc', '-shared', '-fPIC', '-pthread', '-Wall', '-Wextra', '-Werror',
-                            '/project/tests/warmup_host_probe.c', '/project/bridge.c', '-o', str(plugins / 'test-warmup-probe.so')], check=True)
+                            str(source_root / 'tests/warmup_host_probe.c'), str(source_root / 'bridge.c'), '-o', str(plugins / 'test-warmup-probe.so')], check=True)
         config = root / 'config.yaml'
         config.write_text(f'''config-version: 8
 server:
@@ -600,6 +623,9 @@ oauth:
   auth-dir: {auths}
 access:
   api-keys: [synthetic-client-key]
+observability:
+  usage:
+    usage-statistics-enabled: true
 routing:
   strategy: fill-first
   session-affinity: false
@@ -619,7 +645,19 @@ plugins:
 '''+('''    test-warmup-probe:
       enabled: false
       priority: -100
-''' if args.warmup_probe else ''))
+''' if args.warmup_probe else '') + (f'''    cpa-combo-access:
+      enabled: true
+      state_file: {plugins}/data/combo.json
+api-keys:
+  openai-compatibility:
+    - name: fixture-fallback
+      base-url: http://127.0.0.1:{fallback_server.server_port}/v1
+      keys:
+        - api-key: synthetic-fallback-key
+      models:
+        - name: fixture-fallback
+          alias: fixture-fallback
+''' if args.combo_library else ''))
         env = dict(os.environ, SSL_CERT_FILE=str(cert), GOMEMLIMIT='256MiB', GOGC='20')
         if args.warmup_probe:
             env['QFR_TEST_MODEL_RPC'] = 'host.model.' + args.warmup_probe
@@ -659,16 +697,16 @@ plugins:
             raise AssertionError(label + ': ' + repr(last))
 
         def ready():
-            s = status()
-            return len(s['accounts']) == 4 and all(a.get('quota') for a in s['accounts'].values())
+            accounts = status().get('accounts') or {}
+            return len(accounts) == 4 and all(a.get('quota') for a in accounts.values())
 
         generation = 0
 
-        def configure(**settings):
+        def configure():
             nonlocal generation
             generation += 1
             interval = '2m' if generation % 2 else '1m'
-            api(BASE + '/config', {'poll_interval': interval, **settings}, 'PATCH')
+            api(BASE + '/config', {'poll_interval': interval}, 'PATCH')
             wait(lambda: ready() and status()['poll_interval'] == interval + '0s', 'quota refresh')
 
         def chat(stream=False):
@@ -691,6 +729,10 @@ plugins:
         try:
             wait(ready, 'startup')
             wait(lambda: any(m['id'] == MODEL for m in json.loads(api('/v1/models', management=False))['data']), 'model registration')
+            if args.combo_library:
+                from combo_history_fixture import run_combo_history
+                run_combo_history(api, wait, messages, upstream_requests, errors, fallback_server)
+                return
             if args.manual_priority:
                 run_manual_priority(api, status, wait, configure, manual_resets, failures, messages, upstream_requests, errors)
                 return
@@ -736,7 +778,6 @@ plugins:
                 observe('weekly exhaustion and CPA cooldown', lambda rows: all(
                     rows[k].get('routing_status') == 'cooldown' and rows[k]['availability'] == 'exhausted'
                     and rows[k]['quota']['seven_day']['utilization'] == 100 for k in recovery_models))
-
                 # Only the provider's quota changes. A will still reject its
                 # next request, so its apparent recovery must not stick.
                 failures.remove(b)
@@ -807,6 +848,12 @@ plugins:
                 assert result['code'] == 'reset', result
                 wait(lambda: row()['quota']['reset_credits_available'] == 0, 'updated reset count')
                 assert quota_calls[before:] == ['b-sooner'], quota_calls[before:]
+                pending = row()
+                assert pending['availability'] == 'exhausted' and pending['reset_checking'] and not pending.get('can_check_resets'), pending
+                assert quota_cooldown('b-sooner.json'), 'cleared hold before quota returned'
+                exhausted.discard('b-sooner')
+                wait(lambda: row()['availability'] == 'ready', 'delayed reset quota', 12)
+                assert not row().get('reset_checking') and quota_calls[before:] == ['b-sooner', 'b-sooner'], quota_calls[before:]
                 wait(lambda: cpa_row('b-sooner.json')['cooldowns'] == [], 'cleared reset account cooldown')
                 assert quota_cooldown('c-third.json'), 'cleared another account cooldown'
                 try:
@@ -911,45 +958,6 @@ plugins:
                     print('PASS warmup priority: B defers during its own stream and warms while A stays active; '
                           'B-only traffic waits without going upstream, then succeeds after the probe is canceled; '
                           'A remains available throughout', flush=True)
-                    return
-                if traffic:
-                    in_flight = '/v8/management/observability/requests/in-flight'
-                    credential = lambda name: next(f for f in json.loads(api('/v0/management/auth-files'))['files'] if f['name'] == name)
-                    index_b = credential('b-sooner.json')['auth_index']
-                    def simulate_request(text, timeout=5):
-                        raw = api('/v1/responses', {'model': MODEL, 'input': text, 'stream': True},
-                                  management=False, timeout=timeout)
-                        for line in raw.decode().splitlines():
-                            if line.startswith('data: {'):
-                                event = json.loads(line[6:])
-                                if event.get('type') == 'response.completed':
-                                    return event['response']['output'][0]['content'][0]['text']
-                        raise AssertionError('normal response did not complete')
-                    assert not any(r.get('five_hour_idle') for r in view()['accounts']), 'one reading proved idle'
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        held = pool.submit(simulate_request, 'QFR_HOLD_NORMAL', 100)
-                        try:
-                            assert normal_started.wait(5), 'normal request never reached synthetic account A'
-                            wait(lambda: outcome().get('b-sooner.json') == 'traffic_in_flight', 'idle B defers during A traffic', timeout=82)
-                            row = next(r for r in view()['accounts'] if r['id'] == 'b-sooner.json')
-                            assert row['five_hour_idle'] and row['availability'] == 'ready', row
-                            details = json.loads(api(in_flight + '?auth_index=' + index_b))
-                            assert set(details) == {'in_flight', 'by_provider', 'oldest_started_at'}, details
-                            assert details['in_flight'] == 1 and details['by_provider'] == {'codex': 1}, details
-                            assert messages == ['a-later'] and not claims(), messages
-                        finally:
-                            normal_release.set()
-                        assert held.result(timeout=7) == 'a-later'
-                    try:
-                        assert probe_started.wait(8), 'warmup did not start when CPA became quiet'
-                        assert messages == ['a-later', 'b-sooner'], messages
-                        api('/v0/management/auth-files/status', {'name': 'a-later.json', 'disabled': True}, 'PATCH')
-                        assert simulate_request('Synthetic request while warmup is stalled') == 'b-sooner'
-                        assert messages == ['a-later', 'b-sooner', 'b-sooner'], messages
-                        assert set(claims()) == expected_keys and not errors, errors
-                    finally:
-                        probe_release.set()
-                    print('PASS warmup traffic: held account A is counted even when querying idle B; no warmup or claim under aggregate busy; B warms when A ends; normal B request finishes while the warmup response is held', flush=True)
                     return
                 assert all((r['quota']['five_hour']['utilization'] == 0) == already_idle for r in view()['accounts']), 'fixture must start in the requested window state'
                 assert not any(r.get('five_hour_idle') for r in view()['accounts']), 'one observation did not prove idle'
@@ -1066,18 +1074,23 @@ plugins:
             listing = json.loads(api('/v0/management/plugins'))
             registered = next(p for p in listing['plugins'] if p['id'] == PLUGIN)
             assert any(menu['path'] == resource for menu in registered['menus']), registered
-            assert all(field['name'] != 'mode' for field in registered['config_fields']), 'legacy mode still advertised'
-            mode = next(field for field in registered['config_fields'] if field['name'] == 'routing_mode')
-            assert mode['type'] == 'enum' and mode['default'] == 'tier_priority' and mode['enum_values'] == ['tier_priority', 'earliest_reset'], mode
+            assert [f['name'] for f in registered['config_fields']] == ['warmup_after_reset'], registered
+            check_smart(status())
             before_monitor = len(quota_calls), len(upstream_requests), status()['picks']
             for _ in range(10):
                 monitor = json.loads(api(BASE + '/monitor'))
+                check_smart(monitor)
                 assert monitor['version'] and len(monitor['accounts']) == 4
             assert before_monitor == (len(quota_calls), len(upstream_requests), status()['picks']), 'monitor GET triggered polling, inference or selection'
             for method,path in [('POST',resource),('POST',BASE+'/monitor')]:
                 try:api(path,{},method);raise AssertionError('Invalid method accepted')
                 except urllib.error.HTTPError as exc:assert exc.code in (404,405)
             epoch=monitor['history']['epoch']
+            try:
+                api(BASE+'/history',management=False)
+                raise AssertionError('Client key could access routing history')
+            except urllib.error.HTTPError as exc:
+                assert exc.code in (401,403)
             if os.environ.get('QFR_UI_FIXTURE') == '1':
                 free_plans.add('d-backup')
                 exhausted.add('c-third')
@@ -1096,28 +1109,33 @@ plugins:
                 assert exc.code == 401
             assert message() == 'b-sooner', 'enabled router did not select by quota without mode settings'
             assert status()['last_decision']['auth_id'] == 'b-sooner.json'
-            assert len(status()['last_decision']['candidates']) == 4, 'all tiers not offered'
+            assert len(status()['last_decision']['candidates']) == 4, 'not all priorities offered'
+            assert status()['last_decision']['reason'] == 'smart_reset'
+            comparison = status()['last_decision']['comparison']
+            assert comparison['selected']['auth_id'] == 'b-sooner.json' and comparison['basis'] == 'deadline', comparison
+            assert comparison['alternative']['auth_id'] == 'c-third.json', comparison
+            assert json.loads(api(BASE + '/monitor'))['history']['decisions'][0]['decision']['comparison'] == comparison
+            wait(lambda: json.loads(api(BASE+'/history'))['summary']['completed'] >= 1, 'execution history')
+            archive = json.loads(api(BASE+'/history'))
+            event = next(x for x in archive['events'] if x['kind']=='pick')
+            assert archive['accounts'][event['account']]=='b-sooner.json' and event['reason']=='deadline', event
+            accounts['d-backup'][1] = 10
             configure()
-            assert json.loads(api(BASE+'/monitor'))['history']['epoch']!=epoch,'History epoch did not reset'
-            assert status()['selection_policy'] == 'tier_then_five_hour_reset'
-            assert status()['weekly_reset_priority_hours'] == 12
-            configure(weekly_reset_priority=True)
-            assert message() == 'd-backup', 'near weekly reset did not outrank a higher tier'
-            assert status()['last_decision']['reason'] == 'near_weekly_reset'
-            assert status()['last_decision']['weekly_reset']
-            assert json.loads(api(BASE + '/monitor'))['selection_policy'] == 'near_weekly_reset_then_tier_then_five_hour_reset'
-            configure(weekly_reset_priority_hours=6)
-            assert status()['weekly_reset_priority_hours'] == 6
-            assert message() == 'b-sooner', 'eight-hour reset should not qualify at six hours'
-            configure(weekly_reset_priority_hours=24)
-            assert json.loads(api(BASE + '/monitor'))['weekly_reset_priority_hours'] == 24
-            assert message() == 'd-backup', 'eight-hour reset should qualify at 24 hours'
+            assert json.loads(api(BASE+'/monitor'))['history']['epoch'] != epoch, 'History epoch did not reset'
+            assert message() == 'd-backup', 'earliest five-hour reset must win across priorities'
+            accounts['d-backup'][1] = 180
+            backup_weekly_seconds = 600
+            configure()
+            assert message() == 'd-backup', 'earliest weekly reset must win across priorities'
+            decision = status()['last_decision']
+            assert decision['reason'] == 'smart_reset' and decision['auth_id'] == 'd-backup.json', decision
             exhausted.add('d-backup')
             configure()
-            assert message() == 'b-sooner', 'five-hour exhaustion did not fall back to the normal order'
+            assert message() == 'b-sooner', 'five-hour exhaustion did not block weekly winner'
             exhausted.remove('d-backup')
-            configure(weekly_reset_priority=False)
-            assert message() == 'b-sooner', 'turning weekly reset priority off did not restore normal routing'
+            backup_weekly_seconds = 28800
+            configure()
+            assert message() == 'b-sooner', 'later weekly reset displaced an earlier five-hour deadline'
             # Explicit operator pinning wins over plugin ordering.
             verify = json.loads(api('/v8/management/credentials/verify', {'name': 'a-later.json', 'model': MODEL}))
             assert verify['verified'], verify
@@ -1174,7 +1192,7 @@ plugins:
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 while time.monotonic() < end:
                     replies=list(pool.map(lambda i: chat(i%2==0) if i%3==0 else message(i%2==0), range(8)))
-                    assert all(any(account in r for account in ['a-later', 'b-sooner', 'c-third']) for r in replies), 'soak selected outside usable top tier'
+                    assert all(any(account in r for account in accounts) for r in replies), 'soak selected unknown account'
                     if not all('b-sooner' in r for r in replies):
                         print('SOAK fallback observation', json.dumps(status()), flush=True)
                     raw_monitor=api(BASE + '/monitor')
@@ -1194,31 +1212,34 @@ plugins:
                 print(f'PASS soak: {soak_requests} mixed protocol/stream requests in {soak_seconds} seconds; background polling continued; RSS KiB min={min(rss_samples)} max={max(rss_samples)} final={rss_samples[-1]}')
             exhausted.add('b-sooner')
             configure()
-            assert message() == 'c-third', 'within-tier exhaustion'
+            assert message() == 'c-third', 'earliest usable deadline after exhaustion'
             weekly.add('c-third')
             exhausted.add('a-later')
             configure()
-            assert message() == 'd-backup', 'top tier did not fall through'
+            assert message() == 'd-backup', 'last usable account not selected'
             exhausted.add('d-backup')
             configure()
             count = len(messages)
+            picks_before = status()['picks']
             try:
                 message()
                 raise AssertionError('all exhausted succeeded')
             except urllib.error.HTTPError as exc:
                 assert exc.code in (429, 503), exc.read()
             assert len(messages) == count, 'known-empty account reached upstream'
+            assert status()['picks'] == picks_before + 1, 'repeated selection on exhausted roster'
             exhausted.clear()
             weekly.clear()
             configure()
-            assert message() == 'b-sooner', 'higher tier recovery'
+            assert message() == 'b-sooner', 'earliest deadline recovery'
             accounts['b-sooner'][1] = 240
             configure()
             assert message() == 'c-third', 'reset rollover'
             quota_error = True
             api(BASE + '/config', {'poll_interval': '3m'}, 'PATCH')
             wait(lambda: all(s.get('last_error') == 'quota_http_503' for s in status()['accounts'].values()), 'quota error')
-            assert message() == 'a-later', 'unknown quota did not delegate to highest tier'
+            assert message() == 'a-later', 'unknown quota did not delegate to CPA fill-first'
+            assert status()['last_decision']['reason'] == 'quota_unknown_delegate'
             quota_error = False
             accounts['b-sooner'][1] = 20
             configure()
@@ -1276,9 +1297,9 @@ plugins:
             log.seek(0)
             logs = log.read()
             assert 'synthetic-a-later' not in logs, 'credential leaked'
-            print('PASS CPA integration: authenticated status, enabled routing, all-tier candidates, streaming, '
+            print('PASS CPA integration: authenticated status, enabled routing, smart deadlines across priorities, streaming, '
                   '24 concurrent requests, no request-path polling, five-hour/weekly exhaustion, '
-                  'lower-tier failover, all-empty no upstream, recovery, rollover, unknown quota fallback, '
+                  'last usable account, all-empty no upstream, recovery, rollover, unknown quota fallback, '
                   '500/502/503/429/401 failover, tool payloads, client cancellation, pinning, model eligibility, disable/reenable filtering, competing scheduler precedence, '
                   'disable rollback, priorities preserved, no token logging.')
             print('CPA SHA256:', hashlib.sha256(Path(args.cpa).read_bytes()).hexdigest())
@@ -1288,6 +1309,12 @@ plugins:
             print(log.read(), file=sys.stderr)
             raise
         finally:
+            if args.native_isolated:
+                proxy.shutdown()
+                proxy.server_close()
+            if args.combo_library:
+                fallback_server.shutdown()
+                fallback_server.server_close()
             proc.send_signal(signal.SIGTERM)
             try:
                 proc.wait(timeout=15)

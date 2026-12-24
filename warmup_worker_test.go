@@ -140,7 +140,7 @@ func TestWarmupRefusalClosesIdleEpisode(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	cfg := config{WarmupEndpoint: server.URL, WarmupDirectory: dir, WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
+	cfg := config{WarmupEnabled: true, WarmupEndpoint: server.URL, WarmupDirectory: dir, WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
 	w, err := openWarmupWorker(cfg)
 	if err != nil {
 		t.Fatal(err)

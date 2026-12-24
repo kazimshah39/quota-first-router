@@ -1,0 +1,633 @@
+diff --git a/internal/api/server_routes.go b/internal/api/server_routes.go
+index 71e635e0..49620a96 100644
+--- a/internal/api/server_routes.go
++++ b/internal/api/server_routes.go
+@@ -458,6 +458,7 @@ func (s *Server) codexAlphaSearch(c *gin.Context) {
+ 		releaseAttempt = release
+ 		defer releaseAttempt()
+ 	}
++	defer s.handlers.AuthManager.BeginCodexActivity(selected)()
+ 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+ 
+ 	baseHeaders := make(http.Header)
+diff --git a/internal/client/codex/live/capabilities.go b/internal/client/codex/live/capabilities.go
+index 8c393c68..ffaf7f95 100644
+--- a/internal/client/codex/live/capabilities.go
++++ b/internal/client/codex/live/capabilities.go
+@@ -131,6 +131,7 @@ func (h *Handler) HandleHangup(c *gin.Context) {
+ 		writeRealtimeError(c, http.StatusServiceUnavailable, "Codex auth unavailable", "server_error", "codex_auth_unavailable")
+ 		return
+ 	}
++	defer h.authManager.BeginCodexActivity(selected)()
+ 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+ 
+ 	body, errRead := readBody(c.Request.Body)
+diff --git a/internal/client/codex/live/client_secret_test.go b/internal/client/codex/live/client_secret_test.go
+index f38512f1..968f0b9e 100644
+--- a/internal/client/codex/live/client_secret_test.go
++++ b/internal/client/codex/live/client_secret_test.go
+@@ -3,7 +3,10 @@ package live
+ import (
+ 	"bytes"
+ 	"context"
++	"crypto/sha256"
++	"encoding/base64"
+ 	"errors"
++	"fmt"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -86,12 +89,14 @@ func TestStandardRealtimeCallMapsModelAndLocation(t *testing.T) {
+ 	manager := auth.NewManager(nil, nil, nil)
+ 	executor := &captureExecutor{responseBody: io.NopCloser(strings.NewReader("v=0\r\n"))}
+ 	manager.RegisterExecutor(executor)
+-	if _, errRegister := manager.Register(context.Background(), &auth.Auth{
++	token := "h." + base64.RawURLEncoding.EncodeToString([]byte(`{"https://api.openai.com/auth":{"chatgpt_account_id":"ws","chatgpt_user_id":"alice"}}`)) + ".s"
++	a, errRegister := manager.Register(context.Background(), &auth.Auth{
+ 		ID:       "codex-oauth",
+ 		Provider: "codex",
+ 		Status:   auth.StatusActive,
+-		Metadata: map[string]any{"access_token": "oauth-token"},
+-	}); errRegister != nil {
++		Metadata: map[string]any{"access_token": token, "account_id": "ws"},
++	})
++	if errRegister != nil {
+ 		t.Fatalf("register auth: %v", errRegister)
+ 	}
+ 	handler := NewHandler(manager, nil)
+@@ -113,6 +118,17 @@ func TestStandardRealtimeCallMapsModelAndLocation(t *testing.T) {
+ 	if got := modelFromJSON(executor.body); got != defaultLiveModel {
+ 		t.Fatalf("upstream model = %q, want %q; body=%s", got, defaultLiveModel, executor.body)
+ 	}
++	q := auth.CodexQuotaRead{WarmupPriorityTarget: auth.WarmupPriorityTarget{
++		AuthID: a.ID, AuthIndex: a.Index,
++		Member:      fmt.Sprintf("%x", sha256.Sum256([]byte("codex-member\x00ws\x00alice"))),
++		TokenDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(token))),
++	}}
++	busy := manager.ObserveCodexQuota(q).Activity
++	handler.Close()
++	end := manager.ObserveCodexQuota(q).Activity
++	if busy == nil || busy.Active == 0 || end == nil || end.Active != 0 || end.Sequence == 0 {
++		t.Fatalf("retained call activity: %+v -> %+v", busy, end)
++	}
+ }
+ 
+ func TestClientSecretStoreRejectsExpiredToken(t *testing.T) {
+diff --git a/internal/client/codex/live/live.go b/internal/client/codex/live/live.go
+index 35e0e9de..bb2d2068 100644
+--- a/internal/client/codex/live/live.go
++++ b/internal/client/codex/live/live.go
+@@ -280,6 +280,7 @@ func (h *Handler) Handle(c *gin.Context) {
+ 		ctx = attemptCtx
+ 		defer releaseAttempt()
+ 	}
++	defer h.authManager.BeginCodexActivity(selected)()
+ 	selectedIndex := selected.EnsureIndex()
+ 	logging.SetGinCPATraceID(c, selectedIndex)
+ 	if selection != nil {
+@@ -474,6 +475,13 @@ func (h *Handler) Handle(c *gin.Context) {
+ 				selection.Retain()
+ 				session.homeSelection = selection
+ 			}
++			if selection == nil {
++				// The call outlives this HTTP exchange. The session store also
++				// closes resources on replacement, expiry and shutdown.
++				release := h.authManager.BeginCodexActivity(selected)
++				session.resources = &liveSessionResources{}
++				session.resources.add(func() error { release(); return nil })
++			}
+ 			storedSession = h.sessions.put(callID, session)
+ 			sessionStored = storedSession.callID != ""
+ 			if mediaSession != nil {
+diff --git a/internal/client/codex/live/sideband.go b/internal/client/codex/live/sideband.go
+index 16a5df56..f7ecd24c 100644
+--- a/internal/client/codex/live/sideband.go
++++ b/internal/client/codex/live/sideband.go
+@@ -419,6 +419,7 @@ func (h *Handler) HandleSideband(c *gin.Context) {
+ 		ctx = attemptCtx
+ 		defer releaseAttempt()
+ 	}
++	defer h.authManager.BeginCodexActivity(selected)()
+ 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+ 
+ 	upstreamURL := buildSidebandURL(h.sidebandAPIBaseURL, style, callID)
+diff --git a/internal/client/codex/live/websocket.go b/internal/client/codex/live/websocket.go
+index 546bc797..af36f98c 100644
+--- a/internal/client/codex/live/websocket.go
++++ b/internal/client/codex/live/websocket.go
+@@ -95,6 +95,7 @@ func (h *Handler) HandleDirectWebsocket(c *gin.Context) {
+ 		selection.Retain()
+ 		defer selection.End("session_closed")
+ 	}
++	defer h.authManager.BeginCodexActivity(selected)()
+ 	logging.SetGinCPATraceID(c, selected.EnsureIndex())
+ 
+ 	upstreamURL := h.directRealtimeURL(requestedModel)
+diff --git a/sdk/cliproxy/auth/conductor_activity.go b/sdk/cliproxy/auth/conductor_activity.go
+new file mode 100644
+index 00000000..4ce71440
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_activity.go
+@@ -0,0 +1,131 @@
++package auth
++
++import (
++	"context"
++	"crypto/rand"
++	"math"
++	"strings"
++	"sync"
++)
++
++// CodexActivity is an interval witness, not a billable request count. The
++// request and a draining upstream producer can both hold reservations.
++type CodexActivity struct {
++	Epoch    string `json:"epoch"`
++	Sequence uint64 `json:"sequence"`
++	Active   int    `json:"active"`
++}
++
++// Protected by warmupPriorityGate.mu, together with the live reservations.
++// A shared clock lets unknown admissions affect every member in O(1), even
++// if an entire execution falls between polls or predates the first poll.
++type codexActivityClock struct {
++	epoch         string
++	next, unknown uint64
++	last          map[string]uint64
++	unavailable   bool
++}
++
++const maxActivityMembers = 8192
++
++func (c *codexActivityClock) mark(member string) {
++	if c.unavailable {
++		return
++	}
++	if c.next == math.MaxUint64 {
++		// Never wrap, even for a manager that runs indefinitely.
++		c.unavailable = true
++		return
++	}
++	c.next++
++	if member == warmupUnknownMember {
++		c.unknown = c.next
++		return
++	}
++	if c.last == nil {
++		c.last = make(map[string]uint64)
++	}
++	if len(c.last) >= maxActivityMembers && c.last[member] == 0 {
++		// Bound history under credential churn. A global fence advances
++		// every member past the discarded history without resetting clocks.
++		clear(c.last)
++		c.unknown = c.next
++	}
++	c.last[member] = c.next
++}
++
++func (g *warmupPriorityGate) snapshotActivity(member string) *CodexActivity {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	c := &g.activity
++	if c.unavailable {
++		return nil
++	}
++	if c.epoch == "" {
++		c.epoch = rand.Text()
++	}
++	return &CodexActivity{
++		Epoch:    c.epoch,
++		Sequence: max(c.last[member], c.unknown),
++		Active:   g.normal[member] + g.normal[warmupUnknownMember],
++	}
++}
++
++// Don't mistake an unclassified Codex credential for unrelated traffic.
++// Unreadable OAuth claims and SIWC are already unknown to codexWarmupMember.
++func codexActivityMember(a *Auth) string {
++	if a == nil || !strings.EqualFold(strings.TrimSpace(a.Provider), "codex") || a.AuthKind() == AuthKindAPIKey {
++		return ""
++	}
++	member := codexWarmupMember(a)
++	if member == "" {
++		return warmupUnknownMember
++	}
++	return member
++}
++
++// BeginCodexActivity covers standalone routes outside the execution loop.
++// It neither selects an account nor waits on a lease. The caller owns release
++// through the end of the handler or retained session, not just response headers.
++func (m *Manager) BeginCodexActivity(a *Auth) func() {
++	member := codexActivityMember(a)
++	if member == "" || m.HomeEnabled() {
++		return func() {}
++	}
++	g := &m.warmupGate
++	g.mu.Lock()
++	g.increment(member)
++	g.mu.Unlock()
++	return sync.OnceFunc(func() {
++		g.mu.Lock()
++		g.decrement(member)
++		g.mu.Unlock()
++	})
++}
++
++// A prepared credential or a 401 retry can differ from the original pick.
++// Retain both identities until the request ends, without another wait or any
++// change to eligibility. Like admission this runs on the execution goroutine.
++func (m *Manager) noteCodexAttempt(ctx context.Context, a *Auth) {
++	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
++	if scope == nil {
++		return
++	}
++	member := codexActivityMember(a)
++	if member == "" {
++		return
++	}
++	g := &m.warmupGate
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if scope.warmupMembers[member] {
++		g.activity.mark(member)
++		return
++	}
++	if scope.warmupMembers == nil {
++		scope.warmupGate = g
++		scope.warmupMembers = make(map[string]bool)
++	}
++	scope.warmupMembers[member] = true
++	g.increment(member)
++}
+diff --git a/sdk/cliproxy/auth/conductor_activity_test.go b/sdk/cliproxy/auth/conductor_activity_test.go
+new file mode 100644
+index 00000000..72c36bdc
+--- /dev/null
++++ b/sdk/cliproxy/auth/conductor_activity_test.go
+@@ -0,0 +1,180 @@
++package auth
++
++import (
++	"context"
++	"encoding/json"
++	"math"
++	"strconv"
++	"testing"
++	"time"
++
++	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
++	exec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
++)
++
++func activityPoll(t *testing.T, m *Manager, target WarmupPriorityTarget) CodexActivity {
++	t.Helper()
++	r := m.ObserveCodexQuota(CodexQuotaRead{WarmupPriorityTarget: target})
++	if r.Activity == nil || r.Activity.Epoch == "" || r.Activity.Active < 0 {
++		t.Fatalf("invalid activity: %+v", r)
++	}
++	return *r.Activity
++}
++
++func TestCodexActivityPollBinding(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	_, a := warmupTestAccount(t, m, "activity-a", "alice")
++	q := CodexQuotaRead{WarmupPriorityTarget: a}
++	r := m.ObserveCodexQuota(q)
++	if r.Status != "" || r.Activity == nil || r.Activity.Active != 0 || r.Activity.Sequence != 0 {
++		t.Fatalf("clear poll: %+v", r)
++	}
++	raw, err := json.Marshal(r)
++	var wire struct{ Activity map[string]any }
++	if err != nil || json.Unmarshal(raw, &wire) != nil || len(wire.Activity) != 3 || wire.Activity["epoch"] != r.Activity.Epoch || wire.Activity["active"] != float64(0) || wire.Activity["sequence"] != float64(0) {
++		t.Fatalf("wrong wire format: %s", raw)
++	}
++	for _, change := range []func(*CodexQuotaRead){
++		func(q *CodexQuotaRead) { q.AuthID = "stale" }, func(q *CodexQuotaRead) { q.AuthIndex = "stale" },
++		func(q *CodexQuotaRead) { q.Member = "stale" }, func(q *CodexQuotaRead) { q.TokenDigest = "stale" },
++		func(q *CodexQuotaRead) { q.Capture = true },
++	} {
++		bad := q
++		change(&bad)
++		if m.ObserveCodexQuota(bad).Activity != nil {
++			t.Fatal("unbound or non-poll sample")
++		}
++	}
++	m2 := NewManager(nil, nil, nil)
++	_, other := warmupTestAccount(t, m2, "restarted", "alice")
++	if activityPoll(t, m2, other).Epoch == r.Activity.Epoch {
++		t.Fatal("reused epoch")
++	}
++	m.SetConfigSnapshot(&internalconfig.Config{Home: internalconfig.HomeConfig{Enabled: true}})
++	m.SetConfigSnapshot(&internalconfig.Config{})
++	if m.ObserveCodexQuota(q).Activity != nil {
++		t.Fatal("trusted untracked Home interval")
++	}
++	cool, read := refillFixture(t, 300)
++	if got := cool.ObserveCodexQuota(read); got.Status != "checking" || got.Activity == nil || !cool.auths[read.AuthID].Quota.Exceeded {
++		t.Fatal("lost refill state or activity")
++	}
++}
++
++func TestCodexActivityPinnedAndRetry(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	aa, a := warmupTestAccount(t, m, "activity-pin-a", "alice")
++	bb, b := warmupTestAccount(t, m, "activity-pin-b", "bob")
++	before, other := activityPoll(t, m, a), activityPoll(t, m, b)
++	e := newInFlightBlockingExecutor("codex")
++	m.RegisterExecutor(e)
++	release := func() { e.releaseMu.Do(func() { close(e.release) }) }
++	defer release()
++	done := make(chan error, 1)
++	go func() {
++		_, err := m.Execute(t.Context(), []string{"codex"}, exec.Request{Model: a.Model}, exec.Options{Metadata: map[string]any{exec.PinnedAuthMetadataKey: a.AuthID}})
++		done <- err
++	}()
++	select {
++	case <-e.entered:
++	case err := <-done:
++		t.Fatalf("did not dispatch: %v", err)
++	case <-time.After(3 * time.Second):
++		t.Fatal("dispatch timeout")
++	}
++	busy := activityPoll(t, m, a)
++	if busy.Active != 1 || busy.Sequence <= before.Sequence || busy.Epoch != before.Epoch || activityPoll(t, m, b) != other {
++		t.Fatalf("wrong pinned activity: %+v", busy)
++	}
++	release()
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++	if got := activityPoll(t, m, a); got.Active != 0 || got.Sequence < busy.Sequence {
++		t.Fatal("lost completed admission")
++	}
++	// A request can reselect the same member or retry with a refreshed snapshot.
++	scope := m.beginInFlight("codex")
++	defer scope.end()
++	ctx := contextWithInFlightScope(t.Context(), scope)
++	for range 2 {
++		if ok, err := m.admitWarmupPriority(ctx, aa, a.Model, exec.Options{}, false); !ok || err != nil {
++			t.Fatal(err)
++		}
++		next := activityPoll(t, m, a)
++		if next.Active != 1 || next.Sequence <= busy.Sequence {
++			t.Fatal("missed readmission")
++		}
++		busy = next
++	}
++	m.noteCodexAttempt(ctx, bb)
++	if activityPoll(t, m, a).Active != 1 || activityPoll(t, m, b).Active != 1 {
++		t.Fatal("lost retry lifetime")
++	}
++	scope.end()
++	if activityPoll(t, m, a).Active != 0 || activityPoll(t, m, b).Active != 0 {
++		t.Fatal("leaked retry")
++	}
++}
++
++func TestCodexActivityStreamDrain(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	_, a := warmupTestAccount(t, m, "activity-stream", "alice")
++	chunks := make(chan exec.StreamChunk, 1)
++	chunks <- exec.StreamChunk{Payload: []byte("data: bootstrap\n\n")}
++	m.RegisterExecutor(&inFlightStreamExecutor{id: "codex", chunks: chunks})
++	ctx, cancel := context.WithCancel(t.Context())
++	defer cancel()
++	res, err := m.ExecuteStream(ctx, []string{"codex"}, exec.Request{Model: a.Model}, exec.Options{Stream: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	<-res.Chunks
++	busy := activityPoll(t, m, a)
++	cancel()
++	waitForInFlightCount(t, m, 0)
++	drain := activityPoll(t, m, a)
++	close(chunks)
++	for range res.Chunks {
++	}
++	deadline := time.Now().Add(3 * time.Second)
++	for activityPoll(t, m, a).Active > 0 && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	if end := activityPoll(t, m, a); busy.Active == 0 || drain.Active == 0 || end.Active != 0 || end.Sequence < busy.Sequence {
++		t.Fatalf("stream lifetime: %+v %+v %+v", busy, drain, end)
++	}
++}
++
++func TestCodexActivityUnknownAndBounds(t *testing.T) {
++	m := NewManager(nil, nil, nil)
++	_, a := warmupTestAccount(t, m, "activity-unknown-a", "alice")
++	_, b := warmupTestAccount(t, m, "activity-unknown-b", "bob")
++	first := activityPoll(t, m, a)
++	for _, unknown := range []*Auth{{Provider: "codex", Metadata: map[string]any{"access_token": "opaque"}}, {Provider: "codex"}} {
++		end := m.BeginCodexActivity(unknown)
++		if activityPoll(t, m, a).Active == 0 {
++			t.Fatal("unknown execution appeared quiet")
++		}
++		end()
++		end()
++		// Bob missed the whole request, including cancellation and cleanup.
++		next := activityPoll(t, m, b)
++		if next.Sequence <= first.Sequence || next.Active != 0 || next != activityPoll(t, m, a) {
++			t.Fatal("lost unknown activity between polls")
++		}
++		first = next
++	}
++	g := &m.warmupGate
++	for i := range maxActivityMembers + 1 {
++		g.activity.mark(strconv.Itoa(i))
++	}
++	if len(g.activity.last) > maxActivityMembers || activityPoll(t, m, b).Sequence <= first.Sequence {
++		t.Fatal("history eviction lost the activity fence")
++	}
++	g.activity.next = math.MaxUint64
++	g.activity.mark(a.Member)
++	if m.ObserveCodexQuota(CodexQuotaRead{WarmupPriorityTarget: a}).Activity != nil {
++		t.Fatal("trusted a wrapped clock")
++	}
++}
+diff --git a/sdk/cliproxy/auth/conductor_cooldown.go b/sdk/cliproxy/auth/conductor_cooldown.go
+index 6864f5cd..69a98bcb 100644
+--- a/sdk/cliproxy/auth/conductor_cooldown.go
++++ b/sdk/cliproxy/auth/conductor_cooldown.go
+@@ -177,6 +177,13 @@ func (m *Manager) setConfigSnapshotLocked(cfg *internalconfig.Config) bool {
+ 	if homeSessionAliasTTL(previousCfg) != homeSessionAliasTTL(cfg) {
+ 		m.homeSessionAliases.clear()
+ 	}
++	// Home executions bypass standalone admission and may outlive a reload.
++	// Don't certify a quiet interval again until a new manager starts.
++	if cfg.Home.Enabled {
++		m.warmupGate.mu.Lock()
++		m.warmupGate.activity.unavailable = true
++		m.warmupGate.mu.Unlock()
++	}
+ 	m.runtimeConfig.Store(cfg)
+ 	if skipAntigravityTOSRefreshEnabled(previousCfg) != skipAntigravityTOSRefreshEnabled(cfg) || antigravityRefreshSettings(previousCfg) != antigravityRefreshSettings(cfg) {
+ 		m.rescheduleAntigravityRefreshLoop()
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index 20e3196f..f347737a 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -1824,6 +1824,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 			var resp cliproxyexecutor.Response
+ 			errExec := errIntercept
+ 			if errExec == nil {
++				m.noteCodexAttempt(execCtx, auth)
+ 				resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+ 			}
+ 			syncActiveAuth()
+@@ -1848,6 +1849,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req
+ 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+ 					executionSeq = m.nextExecutionSeq()
+ 					startRetry := time.Now()
++					m.noteCodexAttempt(execCtx, auth)
+ 					resp, errExec = executor.Execute(execCtx, auth, execReq, execOpts)
+ 					syncActiveAuth()
+ 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
+@@ -2173,6 +2175,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
+ 			var resp cliproxyexecutor.Response
+ 			errExec := errIntercept
+ 			if errExec == nil {
++				m.noteCodexAttempt(execCtx, auth)
+ 				resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+ 			}
+ 			syncActiveAuth()
+@@ -2196,6 +2199,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
+ 					execCtx = syncMetadataSessionToContext(execCtx, execOpts.Metadata)
+ 					executionSeq = m.nextExecutionSeq()
+ 					startRetry := time.Now()
++					m.noteCodexAttempt(execCtx, auth)
+ 					resp, errExec = executor.CountTokens(execCtx, auth, execReq, execOpts)
+ 					syncActiveAuth()
+ 					errExec = markUpstreamExecutionAttemptFromContext(execCtx, errExec)
+@@ -4657,7 +4661,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
+ 		return auth, errModel
+ 	}
+ 	if !m.HomeEnabled() {
+-		if member := codexWarmupMember(auth); member != "" {
++		if member := codexActivityMember(auth); member != "" {
+ 			g := &m.warmupGate
+ 			_, errAdmission := g.enter(ctx, member, false)
+ 			defer func() { g.mu.Lock(); g.decrement(member); g.mu.Unlock() }()
+@@ -4788,6 +4792,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
+ 
+ 	for {
+ 		activeVerifyAuth.Store(auth)
++		defer m.BeginCodexActivity(auth)()
+ 		streamCtx := verifyRefreshCtx(execCtx)
+ 		streamRes, errStream := executor.ExecuteStream(streamCtx, auth, req, opts)
+ 		streamRes = m.trackWarmupStream(streamCtx, auth, streamRes)
+@@ -4809,6 +4814,7 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
+ 				opts.Stream = false
+ 				for {
+ 					activeVerifyAuth.Store(auth)
++					defer m.BeginCodexActivity(auth)()
+ 					resp, errExec := executor.Execute(verifyRefreshCtx(execCtx), auth, req, opts)
+ 					syncVerifyAuth()
+ 					if errExec != nil {
+diff --git a/sdk/cliproxy/auth/conductor_refill.go b/sdk/cliproxy/auth/conductor_refill.go
+index 9e85db47..3690245e 100644
+--- a/sdk/cliproxy/auth/conductor_refill.go
++++ b/sdk/cliproxy/auth/conductor_refill.go
+@@ -29,9 +29,10 @@ type CodexWindow struct {
+ 	End  int64   `json:"end"`
+ }
+ type CodexRouting struct {
+-	Status string    `json:"status"`
+-	Until  time.Time `json:"until"`
+-	Guard  string    `json:"guard,omitempty"`
++	Status   string         `json:"status"`
++	Until    time.Time      `json:"until"`
++	Guard    string         `json:"guard,omitempty"`
++	Activity *CodexActivity `json:"activity,omitempty"`
+ }
+ 
+ // All fields live under Manager.mu. Only the hold identity and spent bit
+@@ -94,7 +95,7 @@ func (a *Auth) refillGuard() string {
+ 
+ // ObserveCodexQuota never initiates a request. A confirmed manual redemption
+ // carries the pre-redemption guard; otherwise only a real execution can lift a hold.
+-func (m *Manager) ObserveCodexQuota(q CodexQuotaRead) CodexRouting {
++func (m *Manager) ObserveCodexQuota(q CodexQuotaRead) (reply CodexRouting) {
+ 	var changed *Auth
+ 	unlock := func() {}
+ 	if q.Redeemed != "" {
+@@ -127,6 +128,11 @@ func (m *Manager) ObserveCodexQuota(q CodexQuotaRead) CodexRouting {
+ 	if q.Member == "" || q.Member != codexWarmupMember(a) || hex.EncodeToString(digest[:]) != q.TokenDigest {
+ 		return CodexRouting{Status: "unavailable"}
+ 	}
++	// Attach only to authenticated member snapshots, including clear status.
++	// This runs before releasing m.mu and never changes refill eligibility.
++	if !q.Capture && q.Member != warmupUnknownMember && m.inFlightTracker != nil {
++		defer func() { reply.Activity = m.warmupGate.snapshotActivity(q.Member) }()
++	}
+ 	if !m.refillEligibleLocked(a, now) {
+ 		if a.Unavailable && a.NextRetryAfter.After(now) {
+ 			return CodexRouting{Status: "cooldown", Until: a.NextRetryAfter}
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index fd38e289..786386ae 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -761,6 +761,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 					}
+ 				},
+ 			})
++			m.noteCodexAttempt(attemptCtx, auth)
+ 			attemptCleaned = false
+ 			return attemptCtx
+ 		}
+diff --git a/sdk/cliproxy/auth/conductor_warmup.go b/sdk/cliproxy/auth/conductor_warmup.go
+index 3b2fa96f..fc9b2d2a 100644
+--- a/sdk/cliproxy/auth/conductor_warmup.go
++++ b/sdk/cliproxy/auth/conductor_warmup.go
+@@ -19,9 +19,10 @@ const warmupPriorityLimit = 3 * time.Second
+ const warmupUnknownMember = "?"
+ 
+ type warmupPriorityGate struct {
+-	mu     sync.Mutex
+-	normal map[string]int
+-	lease  *warmupPriorityLease // Only one background probe per standalone host.
++	mu       sync.Mutex
++	normal   map[string]int
++	activity codexActivityClock
++	lease    *warmupPriorityLease // Only one background probe per standalone host.
+ }
+ 
+ type WarmupPriorityTarget struct {
+@@ -248,6 +249,7 @@ func (g *warmupPriorityGate) increment(member string) {
+ 		g.normal = make(map[string]int)
+ 	}
+ 	g.normal[member]++
++	g.activity.mark(member)
+ }
+ 
+ func (g *warmupPriorityGate) decrement(member string) {
+@@ -307,7 +309,7 @@ func (m *Manager) admitWarmupPriority(ctx context.Context, a *Auth, model string
+ 	if scope == nil {
+ 		return true, nil
+ 	}
+-	member := codexWarmupMember(a)
++	member := codexActivityMember(a)
+ 	if member == "" {
+ 		return true, nil
+ 	}
+@@ -317,6 +319,10 @@ func (m *Manager) admitWarmupPriority(ctx context.Context, a *Auth, model string
+ 		scope.warmupMembers = make(map[string]bool)
+ 	}
+ 	if scope.warmupMembers[member] {
++		// A fresh selection can reuse a reservation during retry.
++		g.mu.Lock()
++		g.activity.mark(member)
++		g.mu.Unlock()
+ 		return true, ctx.Err()
+ 	}
+ 	scope.warmupMembers[member] = true
+@@ -340,7 +346,7 @@ func (m *Manager) admitWarmupPriority(ctx context.Context, a *Auth, model string
+ // The request reservation covers preparation; this second reservation covers
+ // the old producer if the request retries another account or exits early.
+ func (m *Manager) trackWarmupStream(ctx context.Context, a *Auth, res *cliproxyexecutor.StreamResult) *cliproxyexecutor.StreamResult {
+-	member := codexWarmupMember(a)
++	member := codexActivityMember(a)
+ 	if m.HomeEnabled() || member == "" || res == nil || res.Chunks == nil {
+ 		return res
+ 	}

@@ -1,0 +1,592 @@
+diff --git a/internal/pluginhost/host_model_stream_callbacks.go b/internal/pluginhost/host_model_stream_callbacks.go
+index 5d3836e..7477aea 100644
+--- a/internal/pluginhost/host_model_stream_callbacks.go
++++ b/internal/pluginhost/host_model_stream_callbacks.go
+@@ -5,6 +5,7 @@ import (
+ 	"fmt"
+ 
+ 	"github.com/MoeForge/moego/json"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamtiming"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ )
+@@ -41,9 +42,11 @@ func (h *Host) handleHostModelExecuteStream(ctx context.Context, req rpcHostMode
+ 	callerInstance := hostCallbackInstanceFromContext(ctx)
+ 	var callbackPluginID string
+ 	var callbackInstance *hostCallbackInstance
++	callbackOwned := false
+ 	if req.HostCallbackID != "" {
+ 		var exists bool
+ 		if _, callbackPluginID, callbackInstance, exists = h.lookupCallbackContext(req.HostCallbackID); exists {
++			callbackOwned = callerPluginID == "cpa-combo-access" && callbackPluginID == callerPluginID && callerInstance != nil && callbackInstance == callerInstance
+ 			if callerPluginID != "" && callbackPluginID != "" && callerPluginID != callbackPluginID {
+ 				return nil, fmt.Errorf("host callback ID does not belong to the calling plugin")
+ 			}
+@@ -62,6 +65,7 @@ func (h *Host) handleHostModelExecuteStream(ctx context.Context, req rpcHostMode
+ 	}
+ 	// Detach request cancellation after handoff while preserving callback values and propagating cancellation during bootstrap.
+ 	streamCtx, cancel := newStreamContext(context.WithoutCancel(callbackCtx))
++	streamCtx, delivery := streamdelivery.WithTracker(streamCtx)
+ 	if skipPluginID == "cpa-combo-access" {
+ 		var timing *streamtiming.Timing
+ 		streamCtx, timing = streamtiming.WithBridge(streamCtx)
+@@ -117,6 +121,9 @@ func (h *Host) handleHostModelExecuteStream(ctx context.Context, req rpcHostMode
+ 		return nil, fmt.Errorf("host model stream closed during startup: %w", errCtxStartup)
+ 	}
+ 	streamID := h.modelStreams.complete(inflightID, callerPluginID, callerInstance, req.HostCallbackID, stream.Chunks, cancel)
++	if callbackOwned && callbackCtx.Err() == nil {
++		h.modelStreams.setDelivery(callerPluginID, callerInstance, streamID, delivery, callbackCtx)
++	}
+ 	if streamID == "" {
+ 		cancel()
+ 		return nil, fmt.Errorf("host model stream closed during startup")
+@@ -169,15 +176,22 @@ func (h *Host) handleHostModelStreamRead(ctx context.Context, req pluginapi.Host
+ }
+ 
+ func (h *Host) callHostModelStreamClose(ctx context.Context, request []byte) ([]byte, error) {
+-	var req pluginapi.HostModelStreamCloseRequest
++	var req struct {
++		StreamID string `json:"stream_id"`
++		Outcome  string `json:"outcome"`
++	}
+ 	if errUnmarshal := json.Unmarshal(request, &req); errUnmarshal != nil {
+ 		return nil, fmt.Errorf("decode host model stream close request: %w", errUnmarshal)
+ 	}
+-	out, err := h.handleHostModelStreamClose(ctx, req)
+-	if err != nil {
+-		return nil, err
++	if h != nil && h.modelStreams != nil {
++		entry, ok := h.modelStreams.closeWithDelivery(hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID)
++		if ok && validDeliveryOutcome(req.Outcome) && entry.deliveryCtx.Err() == nil {
++			h.notifyRoutingDelivery(entry.delivery.Selection(), req.Outcome)
++		} else if !ok {
++			h.modelStreams.close(hostCallbackPluginIDFromContext(ctx), hostCallbackInstanceFromContext(ctx), req.StreamID)
++		}
+ 	}
+-	return marshalRPCResult(out)
++	return marshalRPCResult(rpcEmptyResponse{})
+ }
+ 
+ func (h *Host) handleHostModelStreamClose(ctx context.Context, req pluginapi.HostModelStreamCloseRequest) (any, error) {
+diff --git a/internal/pluginhost/model_stream_bridge.go b/internal/pluginhost/model_stream_bridge.go
+index c88116a..296d2e3 100644
+--- a/internal/pluginhost/model_stream_bridge.go
++++ b/internal/pluginhost/model_stream_bridge.go
+@@ -7,6 +7,9 @@ import (
+ 	"strings"
+ 	"sync"
+ 	"sync/atomic"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
+ 
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
+ )
+@@ -35,6 +38,9 @@ type modelStreamEntry struct {
+ 	chunks           <-chan handlers.ModelExecutionChunk
+ 	cancel           context.CancelFunc
+ 	stopScopeCleanup func()
++	delivery         *streamdelivery.Tracker
++	deliveryCtx      context.Context
++	expiry           *time.Timer
+ }
+ 
+ func newModelStreamBridge() *modelStreamBridge {
+@@ -205,17 +211,69 @@ func (b *modelStreamBridge) read(ctx context.Context, pluginID string, instance
+ 		return handlers.ModelExecutionChunk{}, true, ctx.Err()
+ 	case chunk, okRead := <-entry.chunks:
+ 		if !okRead {
+-			b.close(pluginID, instance, id)
++			b.finishRead(pluginID, instance, id)
+ 			return handlers.ModelExecutionChunk{}, true, nil
+ 		}
+ 		if chunk.Err != nil {
+-			b.close(pluginID, instance, id)
++			b.finishRead(pluginID, instance, id)
+ 			return chunk, true, nil
+ 		}
+ 		return chunk, false, nil
+ 	}
+ }
+ 
++func (b *modelStreamBridge) setDelivery(pluginID string, instance *hostCallbackInstance, id string, tracker *streamdelivery.Tracker, ctx context.Context) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	entry, ok := b.streams[id]
++	if ok && entry.pluginID == pluginID && entry.instance == instance {
++		entry.delivery = tracker
++		entry.deliveryCtx = ctx
++		b.streams[id] = entry
++	}
++}
++
++// Release the producer at EOF, retaining only a brief owner-scoped close receipt.
++func (b *modelStreamBridge) finishRead(pluginID string, instance *hostCallbackInstance, id string) {
++	b.mu.Lock()
++	entry, ok := b.streams[id]
++	if !ok || entry.pluginID != pluginID || entry.instance != instance {
++		b.mu.Unlock()
++		return
++	}
++	if entry.delivery == nil || entry.deliveryCtx.Err() != nil {
++		delete(b.streams, id)
++		b.mu.Unlock()
++		closeModelStreamEntry(entry)
++		return
++	}
++	cancel := entry.cancel
++	entry.cancel = nil
++	entry.chunks = nil
++	entry.expiry = time.AfterFunc(5*time.Second, func() { b.close(pluginID, instance, id) })
++	b.streams[id] = entry
++	b.mu.Unlock()
++	if cancel != nil {
++		cancel()
++	}
++}
++
++func (b *modelStreamBridge) closeWithDelivery(pluginID string, instance *hostCallbackInstance, id string) (modelStreamEntry, bool) {
++	if b == nil || instance == nil || pluginID != "cpa-combo-access" {
++		return modelStreamEntry{}, false
++	}
++	b.mu.Lock()
++	entry, ok := b.streams[strings.TrimSpace(id)]
++	if !ok || entry.pluginID != pluginID || entry.instance != instance || entry.delivery == nil || entry.deliveryCtx == nil || instance.closed.Load() {
++		b.mu.Unlock()
++		return modelStreamEntry{}, false
++	}
++	delete(b.streams, strings.TrimSpace(id))
++	b.mu.Unlock()
++	closeModelStreamEntry(entry)
++	return entry, true
++}
++
+ func (b *modelStreamBridge) close(pluginID string, instance *hostCallbackInstance, id string) {
+ 	if b == nil {
+ 		return
+@@ -320,6 +378,9 @@ func (b *modelStreamBridge) closeMatching(pluginID string, instance *hostCallbac
+ }
+ 
+ func closeModelStreamEntry(entry modelStreamEntry) {
++	if entry.expiry != nil {
++		entry.expiry.Stop()
++	}
+ 	if entry.stopScopeCleanup != nil {
+ 		entry.stopScopeCleanup()
+ 	}
+diff --git a/internal/pluginhost/routing_delivery.go b/internal/pluginhost/routing_delivery.go
+new file mode 100644
+index 0000000..a5e88e6
+--- /dev/null
++++ b/internal/pluginhost/routing_delivery.go
+@@ -0,0 +1,45 @@
++package pluginhost
++
++import (
++	"context"
++	"time"
++)
++
++// Bound even plugins that ignore cancellation: occupied slots are not reused until a call returns.
++var routingDeliverySlots = make(chan struct{}, 16)
++
++type routingDelivery struct {
++	SelectionID string `json:"selection_id"`
++	Outcome     string `json:"outcome"`
++}
++
++func validDeliveryOutcome(outcome string) bool {
++	switch outcome {
++	case "empty_stream", "failed_before_output", "forwarded", "interrupted":
++		return true
++	}
++	return false
++}
++
++func (h *Host) notifyRoutingDelivery(selectionID, outcome string) {
++	if h == nil || selectionID == "" || !validDeliveryOutcome(outcome) {
++		return
++	}
++	select {
++	case routingDeliverySlots <- struct{}{}:
++	default:
++		return
++	}
++	go func() {
++		defer func() { <-routingDeliverySlots; _ = recover() }()
++		for _, record := range h.activeRecords() {
++			if record.id != "quota-first-router" || record.loaded == nil || record.loaded.client == nil || h.isPluginFused(record.id) || !h.recordCurrent(record) {
++				continue
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
++			defer cancel()
++			_, _ = callPlugin[rpcEmptyResponse](ctx, record.loaded.client, "routing.delivery", routingDelivery{SelectionID: selectionID, Outcome: outcome})
++			return
++		}
++	}()
++}
+diff --git a/internal/pluginhost/routing_delivery_test.go b/internal/pluginhost/routing_delivery_test.go
+new file mode 100644
+index 0000000..63a15ca
+--- /dev/null
++++ b/internal/pluginhost/routing_delivery_test.go
+@@ -0,0 +1,159 @@
++package pluginhost
++
++import (
++	"context"
++	"encoding/json"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
++	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
++)
++
++type deliveryClient struct{ calls chan routingDelivery }
++
++func (c *deliveryClient) Shutdown() {}
++func (c *deliveryClient) Call(_ context.Context, method string, data []byte) ([]byte, error) {
++	if method == "routing.delivery" {
++		var event routingDelivery
++		_ = json.Unmarshal(data, &event)
++		c.calls <- event
++	}
++	return marshalRPCResult(rpcEmptyResponse{})
++}
++func TestDeliveryEndToEnd(t *testing.T) {
++	client := &deliveryClient{calls: make(chan routingDelivery, 2)}
++	host := New()
++	setHostSnapshotForTest(host, true, capabilityRecord{id: "quota-first-router", loaded: &loadedPlugin{client: client}})
++	owner := &hostCallbackInstance{}
++	chunks := make(chan handlers.ModelExecutionChunk)
++	close(chunks)
++	id := host.modelStreams.open("cpa-combo-access", owner, "scope", chunks, nil)
++	ctx, tr := streamdelivery.WithTracker(context.Background())
++	tr.Pick("selection", true)
++	tr.Attempt("selection")
++	host.modelStreams.setDelivery("cpa-combo-access", owner, id, tr, ctx)
++	_, _, _ = host.modelStreams.read(context.Background(), "cpa-combo-access", owner, id)
++	callCtx := withHostCallbackIdentity(context.Background(), "cpa-combo-access", owner)
++	body, _ := json.Marshal(map[string]string{"stream_id": id, "outcome": "empty_stream", "selection_id": "forged"})
++	if _, err := host.callFromPlugin(callCtx, pluginabi.MethodHostModelStreamClose, body); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case got := <-client.calls:
++		if got.SelectionID != "selection" || got.Outcome != "empty_stream" {
++			t.Fatalf("bad event %#v", got)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("no delivery event")
++	}
++}
++
++func TestDeliveryOpenedWithOwnedScope(t *testing.T) {
++	client := &deliveryClient{calls: make(chan routingDelivery, 1)}
++	host := New()
++	setHostSnapshotForTest(host, true, capabilityRecord{id: "quota-first-router", loaded: &loadedPlugin{client: client}})
++	owner := &hostCallbackInstance{}
++	callbackID, cleanup := host.openCallbackContextForPluginInstance(context.Background(), "cpa-combo-access", owner)
++	defer cleanup()
++	host.SetModelExecutor(&fakeHostModelExecutor{executeModelStream: func(ctx context.Context, _ handlers.ModelExecutionRequest) (handlers.ModelExecutionStream, *interfaces.ErrorMessage) {
++		tr := streamdelivery.From(ctx)
++		tr.Pick("executed", true)
++		tr.Attempt("executed")
++		chunks := make(chan handlers.ModelExecutionChunk)
++		close(chunks)
++		return handlers.ModelExecutionStream{StatusCode: 200, Chunks: chunks}, nil
++	}})
++	req := rpcHostModelExecutionRequest{HostModelExecutionRequest: pluginapi.HostModelExecutionRequest{Stream: true}, HostCallbackID: callbackID}
++	caller := withHostCallbackIdentity(context.Background(), "cpa-combo-access", owner)
++	result, err := host.handleHostModelExecuteStream(caller, req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	streamID := result.(pluginapi.HostModelStreamResponse).StreamID
++	_, _, err = host.modelStreams.read(context.Background(), "cpa-combo-access", owner, streamID)
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw, _ := json.Marshal(map[string]string{"stream_id": streamID, "outcome": "forwarded"})
++	if _, err = host.callHostModelStreamClose(caller, raw); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case event := <-client.calls:
++		if event.SelectionID != "executed" || event.Outcome != "forwarded" {
++			t.Fatal(event)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("no delivery")
++	}
++}
++
++func TestDeliveryEOFAndOwnership(t *testing.T) {
++	for _, terminalError := range []bool{false, true} {
++		t.Run(map[bool]string{false: "eof", true: "error"}[terminalError], func(t *testing.T) {
++			b := newModelStreamBridge()
++			owner := &hostCallbackInstance{}
++			other := &hostCallbackInstance{}
++			chunks := make(chan handlers.ModelExecutionChunk, 1)
++			if terminalError {
++				chunks <- handlers.ModelExecutionChunk{Err: &handlers.ModelExecutionStreamError{Message: "private"}}
++			}
++			close(chunks)
++			var canceled atomic.Int32
++			id := b.open("cpa-combo-access", owner, "scope", chunks, func() { canceled.Add(1) })
++			ctx, tr := streamdelivery.WithTracker(context.Background())
++			tr.Pick("selected", true)
++			tr.Attempt("selected")
++			b.setDelivery("cpa-combo-access", owner, id, tr, ctx)
++			_, done, err := b.read(context.Background(), "cpa-combo-access", owner, id)
++			if err != nil || !done || canceled.Load() != 1 {
++				t.Fatalf("done %v err %v cancel %d", done, err, canceled.Load())
++			}
++			if _, ok := b.closeWithDelivery("cpa-combo-access", other, id); ok {
++				t.Fatal("other instance claimed receipt")
++			}
++			if _, ok := b.closeWithDelivery("other", owner, id); ok {
++				t.Fatal("other plugin claimed receipt")
++			}
++			entry, ok := b.closeWithDelivery("cpa-combo-access", owner, id)
++			if !ok || entry.delivery.Selection() != "selected" {
++				t.Fatal("owner lost receipt")
++			}
++			if _, ok = b.closeWithDelivery("cpa-combo-access", owner, id); ok {
++				t.Fatal("duplicate receipt")
++			}
++		})
++	}
++}
++func TestDeliveryCancelSuppressesReceipt(t *testing.T) {
++	b := newModelStreamBridge()
++	owner := &hostCallbackInstance{}
++	chunks := make(chan handlers.ModelExecutionChunk)
++	close(chunks)
++	ctx, cancel := context.WithCancel(context.Background())
++	_, tr := streamdelivery.WithTracker(ctx)
++	id := b.open("cpa-combo-access", owner, "", chunks, nil)
++	b.setDelivery("cpa-combo-access", owner, id, tr, ctx)
++	cancel()
++	_, _, _ = b.read(context.Background(), "cpa-combo-access", owner, id)
++	if _, ok := b.closeWithDelivery("cpa-combo-access", owner, id); ok {
++		t.Fatal("cancelled receipt retained")
++	}
++}
++func TestDeliveryOutcomeNames(t *testing.T) {
++	for _, s := range []string{"empty_stream", "failed_before_output", "forwarded", "interrupted"} {
++		if !validDeliveryOutcome(s) {
++			t.Fatal(s)
++		}
++	}
++	for _, s := range []string{"", "received", "Forwarded"} {
++		if validDeliveryOutcome(s) {
++			t.Fatal(s)
++		}
++	}
++}
+diff --git a/internal/pluginhost/scheduler.go b/internal/pluginhost/scheduler.go
+index cc1e666..f90acfc 100644
+--- a/internal/pluginhost/scheduler.go
++++ b/internal/pluginhost/scheduler.go
+@@ -11,6 +11,7 @@ import (
+ 
+ 	"github.com/MoeForge/moego/json"
+ 	"github.com/MoeForge/moego/ojson"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
+ 	log "github.com/sirupsen/logrus"
+ )
+@@ -54,6 +55,10 @@ func (h *Host) PickAuth(ctx context.Context, req pluginapi.SchedulerPickRequest)
+ 			mergedExcluded, _ := appendExcludedCandidates(accumulatedExcluded, excludedSet, normalized.ExcludeCandidates)
+ 			normalized.ExcludeCandidates = mergedExcluded
+ 		}
++		if !normalized.Reject && normalized.AuthID != "" {
++			id, _ := req.Options.Metadata[pluginapi.SelectionIDMetadataKey].(string)
++			streamdelivery.From(ctx).Pick(id, record.id == "quota-first-router")
++		}
+ 		return normalized, true, nil
+ 	}
+ 
+diff --git a/internal/streamdelivery/context.go b/internal/streamdelivery/context.go
+new file mode 100644
+index 0000000..f0cda52
+--- /dev/null
++++ b/internal/streamdelivery/context.go
+@@ -0,0 +1,76 @@
++// Package streamdelivery carries host-owned execution correlation, never request metadata.
++package streamdelivery
++
++import (
++	"context"
++	"sync"
++)
++
++type key struct{}
++type candidateKey struct{}
++
++func WithCandidate(ctx context.Context, id string) context.Context {
++	return context.WithValue(ctx, candidateKey{}, id)
++}
++func Candidate(ctx context.Context) string {
++	if ctx == nil {
++		return ""
++	}
++	id, _ := ctx.Value(candidateKey{}).(string)
++	return id
++}
++
++type Tracker struct {
++	mu        sync.Mutex
++	picks     map[string]bool
++	attempts  int
++	selection string
++}
++
++func WithTracker(ctx context.Context) (context.Context, *Tracker) {
++	t := &Tracker{picks: make(map[string]bool)}
++	return context.WithValue(ctx, key{}, t), t
++}
++func From(ctx context.Context) *Tracker {
++	if ctx == nil {
++		return nil
++	}
++	t, _ := ctx.Value(key{}).(*Tracker)
++	return t
++}
++func (t *Tracker) Pick(id string, owned bool) {
++	if t == nil || id == "" {
++		return
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if old, ok := t.picks[id]; ok {
++		t.picks[id] = old && owned
++	} else {
++		t.picks[id] = owned
++	}
++}
++func (t *Tracker) Attempt(id string) {
++	if t == nil {
++		return
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.attempts++
++	if t.attempts == 1 && t.picks[id] {
++		t.selection = id
++	} else {
++		t.selection = ""
++	}
++}
++func (t *Tracker) Selection() string {
++	if t == nil {
++		return ""
++	}
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	if t.attempts != 1 {
++		return ""
++	}
++	return t.selection
++}
+diff --git a/internal/streamdelivery/context_test.go b/internal/streamdelivery/context_test.go
+new file mode 100644
+index 0000000..e537ad5
+--- /dev/null
++++ b/internal/streamdelivery/context_test.go
+@@ -0,0 +1,48 @@
++package streamdelivery
++
++import (
++	"context"
++	"sync"
++	"testing"
++)
++
++func TestCorrelation(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		picks    map[string]bool
++		attempts []string
++		want     string
++	}{
++		{"owned", map[string]bool{"a": true}, []string{"a"}, "a"},
++		{"unowned", map[string]bool{"a": false}, []string{"a"}, ""},
++		{"missing", map[string]bool{}, []string{"a"}, ""},
++		{"different selection", map[string]bool{"a": true}, []string{"b"}, ""},
++		{"retry", map[string]bool{"a": true, "b": true}, []string{"a", "b"}, ""},
++		{"same selection retry", map[string]bool{"a": true}, []string{"a", "a"}, ""},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			_, tracker := WithTracker(context.Background())
++			for id, owned := range tc.picks {
++				tracker.Pick(id, owned)
++			}
++			for _, id := range tc.attempts {
++				tracker.Attempt(id)
++			}
++			if got := tracker.Selection(); got != tc.want {
++				t.Fatalf("got %q want %q", got, tc.want)
++			}
++		})
++	}
++}
++func TestConcurrentTracking(t *testing.T) {
++	_, tr := WithTracker(context.Background())
++	tr.Pick("a", true)
++	var wg sync.WaitGroup
++	for range 40 {
++		wg.Go(func() { tr.Attempt("a"); _ = tr.Selection() })
++	}
++	wg.Wait()
++	if tr.Selection() != "" {
++		t.Fatal("ambiguous retries must be suppressed")
++	}
++}
+diff --git a/sdk/cliproxy/auth/conductor_execution.go b/sdk/cliproxy/auth/conductor_execution.go
+index f22aae0..b3c5d84 100644
+--- a/sdk/cliproxy/auth/conductor_execution.go
++++ b/sdk/cliproxy/auth/conductor_execution.go
+@@ -28,6 +28,7 @@ import (
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexvideo"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
+ 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+@@ -3179,7 +3180,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
+ 				}
+ 			}
+ 		}
+-		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(execCtx, executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
++		streamResult, errStream := m.executeStreamWithModelPoolAndAttemptHook(streamdelivery.WithCandidate(execCtx, selectionIDFromOptions(pickOpts)), executor, auth, provider, execReq, execOpts, routeModel, streamExecutionModel, models, pooled, aliasResult, routing, !homeMode || selection != nil, selection != nil, onHomeStreamAttempt)
+ 		if errStream != nil {
+ 			errStream = markAttemptProvider(errStream, provider)
+ 			if statusCodeFromError(errStream) == http.StatusPaymentRequired && auth != nil {
+diff --git a/sdk/cliproxy/auth/conductor_stream.go b/sdk/cliproxy/auth/conductor_stream.go
+index 7303e79..94448ea 100644
+--- a/sdk/cliproxy/auth/conductor_stream.go
++++ b/sdk/cliproxy/auth/conductor_stream.go
+@@ -11,6 +11,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginwire"
++	"github.com/router-for-me/CLIProxyAPI/v8/internal/streamdelivery"
+ 
+ 	"github.com/MoeForge/moego/json"
+ 	"github.com/MoeForge/moego/ojson"
+@@ -1094,6 +1095,7 @@ func (m *Manager) executeStreamWithModelPoolAndAttemptHook(ctx context.Context,
+ 		var cancelAttempt context.CancelFunc
+ 		var attemptCleaned bool
+ 		startAttempt := func(parent context.Context) context.Context {
++			streamdelivery.From(ctx).Attempt(streamdelivery.Candidate(ctx))
+ 			if cancelAttempt != nil {
+ 				cancelAttempt()
+ 			}

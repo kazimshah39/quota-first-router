@@ -2,7 +2,8 @@
 
 ## Live preview before release
 
-- After each change to the plugin or monitor, run the focused checks, then deploy a versioned preview to the locally installed live CLIProxyAPI. Verify that it loaded and that unrelated settings are unchanged. Keep the previous library and rollback details; never overwrite a loaded native library.
+- After each change to the plugin or monitor, run the focused checks and qualify a versioned preview. As soon as it is ready, deploy it automatically to the locally installed **native (non-Docker) CLIProxyAPI**. Do not wait for ordinary inference requests or streams to finish, drain traffic, or ask for a quiet traffic window. Use a hot reload; keep the guards against concurrent management changes and unsafe state transitions.
+- Verify that the preview loaded and that unrelated settings are unchanged. Keep the previous library and rollback details; never overwrite a loaded native library.
 - Tell the user where to review it in the UI. Do not tag, publish a GitHub release, or update the public store until the user confirms that they manually verified the preview and explicitly approves the release.
 
 ## Keep dashboard help current

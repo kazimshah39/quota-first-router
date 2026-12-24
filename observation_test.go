@@ -50,6 +50,80 @@ func TestObservationBoundsAndCoalescing(t *testing.T) {
 }
 func (s observationSnapshot) CandidateTruncationsForTest() uint64 { return s.Truncations }
 
+func TestSmartRoutingDiagnostics(t *testing.T) {
+	cfg, err := decodeConfig(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := newEngine(nil, nil, cfg)
+	e.now = func() time.Time { return testNow }
+	e.states["a"] = readyState(20, 10)
+	e.pick(fixtureRequest())
+	for name, snapshot := range map[string]any{"monitor": e.monitor(), "status": e.status()} {
+		raw, err := json.Marshal(snapshot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"routing_mode", "selection_policy"} {
+			if fields[field] != "smart" {
+				t.Errorf("%s.%s = %v, want smart", name, field, fields[field])
+			}
+		}
+		for _, field := range []string{"weekly_reset_priority", "weekly_reset_priority_hours"} {
+			if _, found := fields[field]; found {
+				t.Errorf("%s exposes retired setting %s", name, field)
+			}
+		}
+	}
+	if d := e.monitor().History.Decisions[0].Decision; d.AuthID != "a" || d.Reason != "smart_reset" {
+		t.Fatalf("unexpected monitor decision: %+v", d)
+	}
+}
+
+func TestSmartUsageAndReservationRelease(t *testing.T) {
+	cfg, _ := decodeConfig(nil)
+	e := newEngine(nil, nil, cfg)
+	e.now = func() time.Time { return testNow }
+	state := readyState(10, 50)
+	state.Index = "index-a"
+	e.states["a"] = state
+	p := &pluginRuntime{}
+	p.active.Store(e)
+	const selection = "77c183a0-7fa1-4545-bfa2-123456789abc"
+	r := fixtureRequest()
+	r.Options.Metadata = map[string]any{pluginapi.SelectionIDMetadataKey: selection}
+	if got := e.pick(r); got.AuthID != "a" || e.monitor().Accounts[0].Smart.Reserved != 1 {
+		t.Fatalf("missing reservation: %+v", got)
+	}
+	record := pluginapi.UsageRecord{Provider: "codex", AuthID: "a", AuthIndex: state.Index, Generate: true,
+		SelectionID: selection, RequestID: "failed-execution", Failed: true,
+		Detail: pluginapi.UsageDetail{InputTokens: 100, OutputTokens: 20, CachedTokens: 40}}
+	report := func() {
+		t.Helper()
+		raw, err := json.Marshal(record)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.logUsage(raw)
+	}
+	report()
+	if s := e.monitor(); s.Accounts[0].Smart.Reserved != 0 || s.Usage.Failed != 1 || s.Usage.Input != 0 {
+		t.Fatalf("failed pick still reserved or billed: %+v", s)
+	}
+	record.SelectionID, record.RequestID, record.Failed = "", "retry-execution", false
+	report()
+	report() // replay of the same usage callback
+	record.Generate, record.RequestID = false, "not-inference"
+	report()
+	if got := e.monitor().Usage; got.Completed != 1 || got.Failed != 1 || got.Input != 100 || got.Output != 20 || got.Cached != 40 {
+		t.Fatalf("unexpected usage totals: %+v", got)
+	}
+}
+
 func TestMonitorHealthLifecycleAndRedaction(t *testing.T) {
 	cfg, _ := decodeConfig(nil)
 	h := &fakeHost{}

@@ -31,7 +31,7 @@ func TestWarmupTwoCyclesAcrossReloadAndDelayedEligibility(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	cfg := config{WarmupEndpoint: srv.URL, WarmupDirectory: provisionWarmupState(t), WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
+	cfg := config{WarmupEnabled: true, WarmupEndpoint: srv.URL, WarmupDirectory: provisionWarmupState(t), WarmupModel: "gpt-test", RequestTimeout: time.Second, MaxAge: 5 * time.Minute}
 	first := time.Unix(2_000_000_000, 0)
 	now := first
 	var w *warmupWorker

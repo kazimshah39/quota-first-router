@@ -50,28 +50,32 @@ func TestMalformedQuotaNeverReady(t *testing.T) {
 	}
 }
 
-func TestPolicyPermutationAndTierProperties(t *testing.T) {
+func TestSmartPolicyPermutationAndDeadlineProperties(t *testing.T) {
 	random := rand.New(rand.NewPCG(11, 29))
 	for trial := 0; trial < 1000; trial++ {
 		req := pluginapi.SchedulerPickRequest{Provider: "codex", Model: "gpt-test"}
 		states := map[string]accountState{}
 		bestID := ""
-		bestTier := -1000
 		bestMinutes := 10000
 		for i := 0; i < 20; i++ {
 			id := fmt.Sprintf("%02d", i)
-			tier := random.IntN(5) - 2
+			priority := random.IntN(5) - 2
 			minutes := random.IntN(240) + 1
 			used := 10.0
 			if random.IntN(4) == 0 {
 				used = 100
 			}
-			req.Candidates = append(req.Candidates, pluginapi.SchedulerAuthCandidate{ID: id, Provider: "codex", Priority: tier})
+			req.Candidates = append(req.Candidates, pluginapi.SchedulerAuthCandidate{ID: id, Provider: "codex", Priority: priority})
 			states[id] = readyState(minutes, used)
-			if used < 100 && (bestID == "" || tier > bestTier || tier == bestTier && (minutes < bestMinutes || minutes == bestMinutes && id < bestID)) {
-				bestID = id
-				bestTier = tier
-				bestMinutes = minutes
+			if random.IntN(2) == 0 {
+				weekly := random.IntN(240) + 1
+				q := states[id].Snapshot
+				q.Weekly.ResetsAt = ptrTime(testNow.Add(time.Duration(weekly) * time.Minute))
+				q.weeklyPriorityWindow = &q.Weekly
+				minutes = min(minutes, weekly)
+			}
+			if used < 100 && (minutes < bestMinutes || minutes == bestMinutes && id < bestID) {
+				bestID, bestMinutes = id, minutes
 			}
 		}
 		random.Shuffle(len(req.Candidates), func(i, j int) { req.Candidates[i], req.Candidates[j] = req.Candidates[j], req.Candidates[i] })

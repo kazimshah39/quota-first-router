@@ -20,10 +20,11 @@ type resetTicket struct {
 }
 
 type resetActionResult struct {
-	Code    string             `json:"code"`
-	Count   *int               `json:"available_count,omitempty"`
-	Ticket  string             `json:"ticket,omitempty"`
-	Credits *[]resetCreditView `json:"credits,omitempty"`
+	Code        string             `json:"code"`
+	ConfirmedAt *time.Time         `json:"confirmed_at,omitempty"`
+	Count       *int               `json:"available_count,omitempty"`
+	Ticket      string             `json:"ticket,omitempty"`
+	Credits     *[]resetCreditView `json:"credits,omitempty"`
 }
 
 type resetTarget struct {
@@ -78,9 +79,12 @@ func (e *engine) checkReset(ctx context.Context, index string, observedAt int64)
 	}
 	id, member, ok := e.resetAccount(index)
 	e.mu.RLock()
-	current := e.states[id].Snapshot
+	state := e.states[id]
 	e.mu.RUnlock()
-	if !ok || current == nil || current.ReadAt.UnixMilli() != observedAt {
+	if state.resetConfirmation != nil {
+		return 409, resetActionResult{Code: "reset_in_progress"}
+	}
+	if !ok || state.Snapshot == nil || state.Snapshot.ReadAt.UnixMilli() != observedAt {
 		return 409, resetActionResult{Code: "account_changed"}
 	}
 	target, ok := e.resetTarget(index, id, member)
@@ -135,7 +139,7 @@ func (e *engine) useReset(ctx context.Context, ticket string) (int, resetActionR
 		e.mu.Unlock()
 		return 429, resetActionResult{Code: "try_later"}
 	}
-	if e.resetBusy[t.member] {
+	if e.resetBusy[t.member] || e.states[t.id].resetConfirmation != nil || e.warmupInFlight == t.member {
 		e.mu.Unlock()
 		return 409, resetActionResult{Code: "reset_in_progress"}
 	}
@@ -161,7 +165,8 @@ func (e *engine) useReset(ctx context.Context, ticket string) (int, resetActionR
 	if bank.selectCredit(t.credit, e.now()).ID == "" {
 		return 409, resetActionResult{Code: "no_eligible_credit", Count: bank.Count}
 	}
-	proof := e.captureResetCooldown(ctx, t, target.credential)
+	digest := tokenDigest(target.credential)
+	guard := e.captureResetCooldown(ctx, t, target.credential)
 	if !e.now().Before(t.expires) || ctx.Err() != nil {
 		return 409, resetActionResult{Code: "check_again"}
 	}
@@ -178,20 +183,24 @@ func (e *engine) useReset(ctx context.Context, ticket string) (int, resetActionR
 	}
 	e.mu.Unlock()
 	code := e.resetProvider.redeem(ctx, target.credential, t.member, t.credit)
-	if code != "reset" {
-		proof = nil
-	} else {
-		e.endRedeemedPriority(t)
-		if proof != nil {
-			proof.redeemedAt = e.now()
+	result := resetActionResult{Code: code}
+	var proof *resetConfirmation
+	if code == "reset" {
+		now := e.now()
+		result.ConfirmedAt = &now
+		redeemedDigest := tokenDigest(target.credential)
+		if redeemedDigest != digest {
+			guard = ""
 		}
+		proof = &resetConfirmation{member: t.member, digest: redeemedDigest, guard: guard, redeemedAt: now}
+		e.endRedeemedPriority(t)
 	}
 	busy = false // scheduleResetRefresh clears the marker with the new revision.
 	e.scheduleResetRefresh(t, proof)
-	return 200, resetActionResult{Code: code}
+	return 200, result
 }
 
-func (e *engine) scheduleResetRefresh(t resetTicket, proof *resetCooldownProof) {
+func (e *engine) scheduleResetRefresh(t resetTicket, proof *resetConfirmation) {
 	e.mu.Lock()
 	// Publish the end of redemption together with the new refresh revision.
 	// An immediate post-reset read must not see the old busy marker.
@@ -200,7 +209,8 @@ func (e *engine) scheduleResetRefresh(t resetTicket, proof *resetCooldownProof) 
 	if ok && s.Index == t.index && s.Snapshot != nil && s.Snapshot.warmupAccountKey == t.member {
 		s.NextRefresh = time.Time{}
 		s.resetRefresh++
-		s.resetCooldown = proof
+		s.learning = memberLearning{}
+		s.resetConfirmation = proof
 		s.routingConfirmed = false
 		s.priorityKey = ""
 		// A manual reset is not a natural rollover or evidence of a warmup.

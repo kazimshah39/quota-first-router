@@ -7,13 +7,9 @@ plugins:
     quota-first-router:
       enabled: true
       priority: 100
-      routing_mode: tier_priority  # or earliest_reset to ignore tiers
       poll_interval: 1m
       max_age: 5m
       request_timeout: 10s
-      # Prefer usable accounts within the configured weekly reset window.
-      weekly_reset_priority: false
-      weekly_reset_priority_hours: 12  # Whole hours, 1–48; only used when enabled.
       # Optional. See docs/operations.md for private state provisioning.
       warmup_after_reset: false
       # warmup_model: gpt-6-luna  # Default; override only if needed.

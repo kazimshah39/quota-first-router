@@ -20,7 +20,6 @@ func manualFixture(t *testing.T) (*engine, *time.Time, priorityAction) {
 	t.Helper()
 	cfg, _ := decodeConfig(nil)
 	cfg.WarmupDirectory = provisionWarmupState(t)
-	cfg.WeeklyResetPriority = true
 	h := &fakeHost{}
 	cred := credential{Type: "codex", AccountID: "team", AccessToken: testMemberToken("team", "user", "one")}
 	h.raw, _ = json.Marshal(cred)
@@ -159,30 +158,29 @@ func TestManualPriorityAdmission(t *testing.T) {
 			t.Fatalf("wanted %s %s got %+v", id, reason, e.last)
 		}
 	}
-	for _, mode := range []string{tierPriority, earliestReset} {
-		e.cfg.RoutingMode = mode
-		want("d", "manual_priority")
-		r.Options.Metadata = map[string]any{"pinned_auth_id": "a"}
-		want("a", "near_weekly_reset")
-		r.Options.Metadata = nil
-		r.Candidates[1].Attributes["qfr_member"] = warmupMemberKey("team", "other")
-		want("a", "near_weekly_reset")
-		r.Candidates[1].Attributes["qfr_member"] = d.Snapshot.warmupAccountKey
-		d.Snapshot.Models = map[string][]quotaWindow{"alias": {{Utilization: ptrFloat(100)}}}
-		r.Candidates[1].Attributes["qfr_model"] = "alias"
-		want("a", "near_weekly_reset")
-		delete(r.Candidates[1].Attributes, "qfr_model")
-		d.LastError = "quota_http_503"
-		e.states["d"] = d
-		e.reconcilePriority("d")
-		want("a", "near_weekly_reset")
-		if !e.monitor().ManualPriority.Paused {
-			t.Fatal("temporary error removed choice")
-		}
-		d.LastError = ""
-		e.states["d"] = d
-		want("d", "manual_priority")
+	want("d", "manual_priority")
+	r.Options.Metadata = map[string]any{"pinned_auth_id": "a"}
+	if got := e.pick(r); got.AuthID != "a" {
+		t.Fatalf("manual priority overrode pin: %+v", got)
 	}
+	r.Options.Metadata = nil
+	r.Candidates[1].Attributes["qfr_member"] = warmupMemberKey("team", "other")
+	want("a", "smart_reset")
+	r.Candidates[1].Attributes["qfr_member"] = d.Snapshot.warmupAccountKey
+	d.Snapshot.Models = map[string][]quotaWindow{"alias": {{Utilization: ptrFloat(100)}}}
+	r.Candidates[1].Attributes["qfr_model"] = "alias"
+	want("a", "smart_reset")
+	delete(r.Candidates[1].Attributes, "qfr_model")
+	d.LastError = "quota_http_503"
+	e.states["d"] = d
+	e.reconcilePriority("d")
+	want("a", "smart_reset")
+	if !e.monitor().ManualPriority.Paused {
+		t.Fatal("temporary error removed choice")
+	}
+	d.LastError = ""
+	e.states["d"] = d
+	want("d", "manual_priority")
 	data, _ := json.Marshal(e.monitor())
 	if strings.Contains(string(data), d.Snapshot.warmupAccountKey) || strings.Contains(string(data), d.Snapshot.tokenDigest) {
 		t.Fatal("identity leak")
@@ -320,6 +318,105 @@ func TestManualPriorityStructuredLimit(t *testing.T) {
 		if e.manual.choice.ID != "" {
 			t.Fatal("matching 429 retained choice")
 		}
+	}
+}
+
+func TestManualPriorityStartupRoster(t *testing.T) {
+	for _, outcome := range []string{"removal", "replacement", "expiry", "grace", "disabled", "index", "clear"} {
+		t.Run(outcome, func(t *testing.T) {
+			e, now, action := manualFixture(t)
+			if status, _ := e.changePriority(action); status != 200 {
+				t.Fatal(status)
+			}
+			original := e.manual.choice
+			state := e.states["d"]
+			e.closePriority()
+			e.states = make(map[string]accountState)
+			e.openPriority()
+			h := e.host.(*fakeHost)
+			e.fetcher = &fakeFetcher{plan: "plus"}
+			// Disk-style rows may have neither field or just one of them.
+			for _, entries := range [][]pluginapi.HostAuthFileEntry{
+				nil,
+				{{Provider: "codex"}},
+				{{ID: "d", Provider: "codex"}},
+				{{AuthIndex: "index", Provider: "codex"}},
+				{{ID: "other", AuthIndex: "other", Provider: "codex"}},
+			} {
+				h.entries = entries
+				e.refreshQuota(t.Context())
+				if e.manual.choice != original || e.preferredLocked(*now) != "" {
+					t.Fatal("incomplete roster lost or used restored choice")
+				}
+			}
+			switch outcome {
+			case "grace":
+				*now = now.Add(2 * time.Minute)
+				e.refreshQuota(t.Context())
+			case "expiry":
+				*now = original.Until
+				e.refreshQuota(t.Context())
+			case "disabled", "index":
+				entry := pluginapi.HostAuthFileEntry{ID: "d", AuthIndex: "index", Provider: "codex"}
+				if outcome == "disabled" {
+					entry.Disabled = true
+				} else {
+					entry.AuthIndex = "replacement"
+				}
+				h.entries = []pluginapi.HostAuthFileEntry{entry}
+				e.refreshQuota(t.Context())
+			case "clear":
+				if status, _ := e.changePriority(priorityAction{Action: "clear", Revision: e.manual.revision}); status != 200 {
+					t.Fatal(status)
+				}
+			default:
+				// The fresh matching quota proves the original allowance before
+				// a later removal or replacement is considered authoritative.
+				clear(e.states)
+				state.Snapshot.ReadAt = *now
+				e.states["d"] = state
+				e.reconcilePriority("d")
+				if e.preferredLocked(*now) != "d" || e.manual.choice != original {
+					t.Fatal("matching allowance did not resume unchanged")
+				}
+				if outcome == "removal" {
+					h.entries = nil
+					e.refreshQuota(t.Context())
+				} else {
+					state.Snapshot.warmupAccountKey = warmupMemberKey("team", "replacement")
+					e.states["d"] = state
+					e.reconcilePriority("d")
+				}
+			}
+			if e.manual.choice.ID != "" {
+				t.Fatal("terminal condition retained choice", outcome)
+			}
+		})
+	}
+}
+
+func TestManualPriorityStartupUnknownAllowance(t *testing.T) {
+	e, now, action := manualFixture(t)
+	if status, _ := e.changePriority(action); status != 200 {
+		t.Fatal(status)
+	}
+	original, state := e.manual.choice, e.states["d"]
+	e.closePriority()
+	clear(e.states)
+	e.openPriority()
+	e.reconcilePriorityRoster(nil)
+	state.Snapshot.warmupAbsoluteReset = false
+	e.states["d"] = state
+	e.reconcilePriority("d")
+	delete(e.states, "d")
+	e.reconcilePriorityRoster(nil)
+	if e.manual.choice != original || e.manual.seen || e.preferredLocked(*now) != "" {
+		t.Fatal("unknown window ended startup grace")
+	}
+	*now = now.Add(2 * time.Minute)
+	e.reconcilePriorityRoster(nil)
+	if e.manual.choice.ID != "" {
+		t.Fatal("unknown window extended grace")
 	}
 }
 

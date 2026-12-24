@@ -107,12 +107,16 @@ button:disabled { opacity: .55; cursor: wait; }
 .column-head span:nth-last-child(-n+2) { text-align: center; }
 .roster:not(:has(.account)) .column-head { display: none; }
 .accounts > p { text-align: center; padding: 28px; }
-.account-tier > h2 { padding: 4px var(--gutter); font-size: 12px; background: var(--bg); border-block: 1px solid var(--line); }
-.tier-priority { color: var(--muted); font-weight: 400; }
+.forecast { grid-column: 1 / -1; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.pick-comparison { grid-column: 1 / -1; min-width: 0; margin-top: 4px; font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.pick-heading { color: var(--selected-ink); font-weight: 600; }
+.pick-comparison dl { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 10px; }
+.pick-comparison dt { font-weight: 600; }
+.pick-comparison dd { margin: 0; color: var(--muted); }
 #coverage:not([hidden]) { margin-bottom: 6px; }
 .account { min-width: 0; min-height: 52px; padding-block: 7px; scroll-margin-top: 42px; }
 .account + .account { border-top: 1px solid var(--line); }
-.account-tier:last-child .account:last-child { border-radius: 0 0 12px 12px; }
+.account:last-child { border-radius: 0 0 12px 12px; }
 .account:hover, .account:focus-within { background: var(--bg); }
 .account[data-selected="true"] { background: var(--selected); box-shadow: inset 3px 0 var(--selected-ink); }
 .account-head { grid-area: 1 / 1; min-width: 0; }
@@ -169,15 +173,33 @@ button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selec
 .activity-body { display: grid; gap: 5px; }
 .activity { list-style: none; padding: 0; margin: 0; max-height: 310px; overflow: auto; }
 .activity:empty { display: none; }
+.activity:focus-visible { outline-offset: -2px; }
 .activity-row { display: grid; grid-template-columns: 7px minmax(0, 1fr) auto; align-items: baseline; gap: 7px; padding: 5px 2px; border-bottom: 1px solid var(--line); }
 .activity-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); align-self: center; }
 .activity-row[data-kind="issue"] .activity-dot { background: var(--red); }
 .activity-row[data-kind="selected"] .activity-dot { background: var(--focus); }
 .activity-row[data-kind="recovered"] .activity-dot { background: var(--green-fill); }
 .activity-label { min-width: 0; overflow-wrap: anywhere; }
+.activity-row:has(.pick-comparison) { row-gap: 2px; }
+.activity-row .pick-comparison { grid-column: 2 / -1; margin: 0; }
 .activity-label strong { font-size: 12px; }
 .activity time { font: 11px var(--numbers); color: var(--muted); white-space: nowrap; }
 .activity-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+#open-history { margin-inline-start: auto; }
+#open-history:hover { background: var(--selected); }
+.history-dialog { width: min(620px, calc(100% - 24px)); max-height: min(80dvh, 640px); padding: 0; overflow: hidden; }
+.history-dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr); }
+.history-dialog .help-content { display: grid; gap: 8px; }
+.history-dialog p { margin: 0; }
+#history-status:empty, #history-events:empty { display: none; }
+#history-events { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line); }
+#history-events li { padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12px; overflow-wrap: anywhere; }
+#history-events li:focus-visible { outline-offset: -2px; }
+#history-events .history-evidence { margin-top: 3px; color: var(--muted); }
+.history-event-head { display: flex; justify-content: space-between; gap: 2px 10px; flex-wrap: wrap; }
+.history-event-head time { font: 11px/1.6 var(--numbers); }
+#history-next { justify-self: start; }
+#history-next[aria-disabled="true"] { opacity: .55; cursor: wait; }
 @media (max-width: 900px) {
   .roster { --gutter: 10px; }
   .account-head h3 { font-size: 12px; }
@@ -198,7 +220,9 @@ button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selec
   .filter-count { margin-inline-start: 4px; }
   .column-head { display: none; }
   .account { grid-template-columns: minmax(0, 1fr) 44px 44px; padding: 7px 10px; gap: 3px 2px; }
-  .account-tier:first-child > h2 { border-top: none; border-radius: 12px 12px 0 0; }
+  .account:first-child { border-radius: 12px 12px 0 0; }
+  .forecast { margin-top: 0; }
+  .account:only-child { border-radius: 12px; }
   .account .quota-name { display: inline; }
   .account .reset-badge { grid-area: 1 / 2; }
   .account .priority-pin { grid-area: 1 / 3; }
@@ -206,6 +230,8 @@ button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selec
   .quota-bar { height: 5px; }
   .quota-value::after { content: ' left'; font-size: 11px; font-weight: 400; }
   .account-notice { margin: 0; }
+  .activity-row .pick-comparison { grid-column: 1 / -1; }
+  .pick-comparison dl { column-gap: 6px; row-gap: 3px; margin-top: 2px; }
 }
 @media (max-width: 380px) {
   main { padding: 8px; }
