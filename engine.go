@@ -57,6 +57,7 @@ type engine struct {
 	startup        startupRestrictions
 	archive        routingArchive
 	routes         routeMemory
+	affinity       affinityMemory
 	usage          localUsage
 	deliveries     deliveryMemory
 	recovery       map[routeKey]capacityRecovery
@@ -88,11 +89,14 @@ type engine struct {
 	resetSlots     chan struct{}
 	quotaWake      chan struct{}
 	manual         manualPriority
+	claude         *claudePool
 }
 
 func newEngine(host authHost, fetcher quotaFetcher, cfg config) *engine {
-	return &engine{host: host, fetcher: fetcher, cfg: cfg, now: time.Now, states: make(map[string]accountState), observations: newObservation(time.Now()),
+	e := &engine{host: host, fetcher: fetcher, cfg: cfg, now: time.Now, states: make(map[string]accountState), observations: newObservation(time.Now()),
 		resetTickets: make(map[string]resetTicket), resetBusy: make(map[string]bool), resetSlots: make(chan struct{}, 4), quotaWake: make(chan struct{}, 1)}
+	e.claude = newClaudePool(host, cfg, func() time.Time { return e.now() }, e.observations, &e.archive)
+	return e
 }
 
 func (e *engine) run(ctx context.Context) {
@@ -160,7 +164,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			e.states[id] = s
 		}
 		e.mu.Unlock()
-		e.observations.incident("", "roster", "credential_list_failed", e.now())
+		e.observations.incident("codex", "", "roster", "credential_list_failed", e.now())
 		return
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })
@@ -216,7 +220,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 	e.verifyStartupRestrictions(ctx, entries)
 	e.reconcilePriorityRoster(entries)
 	if previousListError != "" {
-		e.observations.incident("", "roster", "recovered", e.now())
+		e.observations.incident("codex", "", "roster", "recovered", e.now())
 	}
 	for _, entry := range entries {
 		if ctx.Err() != nil {
@@ -291,7 +295,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 				}
 			}
 			state.NextRefresh = now.Add(delay)
-			e.observations.incident(entry.ID, "quota", state.LastError, now)
+			e.observations.incident("codex", entry.ID, "quota", state.LastError, now)
 		} else {
 			state.Snapshot = &snap
 			state.LastError = ""
@@ -303,7 +307,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 				state.WarmupWindow.observe(snap, now, min(e.cfg.MaxAge, 2*time.Minute))
 			}
 			if previousError != "" {
-				e.observations.incident(entry.ID, "quota", "recovered", now)
+				e.observations.incident("codex", entry.ID, "quota", "recovered", now)
 			}
 		}
 		e.recordRollover(entry.ID, previous, state, now)
@@ -416,7 +420,28 @@ func candidateIdentity(c pluginapi.SchedulerAuthCandidate) string {
 	return (credential{Type: c.Provider, AccountUUID: account, AccountID: accountID, Organization: org, AccessToken: token}).identity()
 }
 
+// A Claude-only pick never touches Codex state. It is never rejected.
+func (e *engine) pickClaude(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickResponse {
+	if e.failed.Load() {
+		return pluginapi.SchedulerPickResponse{}
+	}
+	d, now, ok := e.claude.pick(req)
+	if !ok {
+		return pluginapi.SchedulerPickResponse{}
+	}
+	e.observations.recordDecision(claudeProvider, d, req.Model, req.Stream, now)
+	e.picks.Add(1)
+	if d.AuthID == "" {
+		return pluginapi.SchedulerPickResponse{ExcludeCandidates: d.Excluded}
+	}
+	e.routed.Add(1)
+	return pluginapi.SchedulerPickResponse{AuthID: d.AuthID, Handled: true}
+}
+
 func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPickResponse {
+	if providerOnly(req, claudeProvider) {
+		return e.pickClaude(req)
+	}
 	e.mu.Lock()
 	if e.failed.Load() {
 		e.mu.Unlock()
@@ -426,23 +451,30 @@ func (e *engine) pick(req pluginapi.SchedulerPickRequest) pluginapi.SchedulerPic
 	e.usage.pruneIdentities(now, e.states)
 	_, typical := e.usage.demand(now)
 	model := routeModel(req.Model)
+	pending, completed := e.usage.counts(now)
 	r := ranking{
-		maxAge: e.cfg.MaxAge, preferred: e.preferredLocked(now), plans: e.plans, pending: e.usage.counts(now),
+		maxAge: e.cfg.MaxAge, strategy: e.cfg.RoutingStrategy, preferred: e.preferredLocked(now), plans: e.plans, pending: pending, completed: completed,
 		typical: typical, busy: e.resetBusy, startup: &e.startup, model: model, overloads: e.routes.overloads, previous: e.routes.last[model].id, recovery: e.recovery,
 	}
-	if last := e.routes.last[model]; now.Before(last.until) {
-		r.recent = last.key
+	digest, valid := affinityDigest(model, req)
+	if valid {
+		r.recent = e.affinity.get(digest, now)
 	}
 	d := choose(req, e.states, now, r)
 	e.updateCapacityRecovery(req, d, now, r)
+	provider := ""
 	if providerOnly(req, "codex") {
+		provider = "codex"
+		if valid {
+			e.rememberAffinityLocked(d, digest, now)
+		}
 		e.recordPick(req, d, now)
 	}
 	e.reserveLocked(req, d, now)
 	e.rememberDeliveryLocked(req, d, now)
 	e.last = d
 	e.mu.Unlock()
-	e.observations.recordDecision(d, req.Model, req.Stream, now)
+	e.observations.recordDecision(provider, d, req.Model, req.Stream, now)
 	e.picks.Add(1)
 	if d.AuthID == "" {
 		// Stop repeated selection passes only for a completely known-empty
@@ -485,5 +517,5 @@ func (e *engine) status() any {
 		Picks        uint64                  `json:"picks"`
 		Routed       uint64                  `json:"routed"`
 		WorkerFailed bool                    `json:"worker_failed"`
-	}{buildVersion, smartMode, e.usage.totals, smartMode, "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
+	}{buildVersion, e.cfg.strategy(), e.usage.totals, e.cfg.strategy(), "active", e.cfg.PollInterval.String(), e.cfg.MaxAge.String(), accounts, e.listErr, e.last, e.picks.Load(), e.routed.Load(), e.failed.Load()}
 }

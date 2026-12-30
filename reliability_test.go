@@ -66,8 +66,11 @@ func TestPerModelStability(t *testing.T) {
 	set("a", 20)
 	set("b", 21)
 	now = now.Add(2 * time.Minute)
-	if e.pick(r).AuthID != "a" {
-		t.Fatal("expired preference")
+	if e.pick(r).AuthID != "b" {
+		t.Fatal("preference expired too early")
+	}
+	if e.pick(onlyA).AuthID != "a" {
+		t.Fatal("could not establish recent choice for capacity test")
 	}
 	// The quota reading is exactly two minutes old, but remains eligible
 	// until MaxAge. Its matching host activity must still beat stability.

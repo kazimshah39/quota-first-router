@@ -56,23 +56,38 @@ func (p *pluginRuntime) logPick(callbackID string, req pluginapi.SchedulerPickRe
 	if id := accountFingerprint(pick.AuthID); id != "" {
 		fields["account"] = id
 	}
-	p.logRouting(callbackID, "codex pick", trace, selection, fields)
+	event := "codex pick"
+	if providerOnly(req, claudeProvider) {
+		event = "claude pick"
+	}
+	p.logRouting(callbackID, event, trace, selection, fields)
 }
 
 func (p *pluginRuntime) logUsage(raw []byte) {
-	// Inspect structured quota failures in memory only. Never log or store
-	// upstream bodies, headers or client keys.
+	// Inspect structured quota failures and rate-limit headers in memory only.
+	// Never log or store upstream bodies, headers or client keys.
 	var record pluginapi.UsageRecord
-	if json.Unmarshal(raw, &record) != nil || record.Provider != "codex" || record.AuthID == "" {
+	if json.Unmarshal(raw, &record) != nil || record.AuthID == "" {
 		return
 	}
-	if e := p.active.Load(); e != nil && record.Generate {
-		e.accountUsage(record)
-	}
-	if record.Failed && record.Failure.StatusCode == 429 {
-		if e := p.active.Load(); e != nil {
-			e.priorityFailure(record.AuthID, record.AuthIndex, record.RequestedAt, record.Failure.Body)
+	event := "codex usage"
+	switch record.Provider {
+	case "codex":
+		if e := p.active.Load(); e != nil && record.Generate {
+			e.accountUsage(record)
 		}
+		if record.Failed && record.Failure.StatusCode == 429 {
+			if e := p.active.Load(); e != nil {
+				e.priorityFailure(record.AuthID, record.AuthIndex, record.RequestedAt, record.Failure.Body)
+			}
+		}
+	case claudeProvider:
+		event = "claude usage"
+		if e := p.active.Load(); e != nil {
+			e.claude.handleUsage(record)
+		}
+	default:
+		return
 	}
 	if routingID(record.TraceID, true) == "" {
 		return
@@ -90,7 +105,7 @@ func (p *pluginRuntime) logUsage(raw []byte) {
 	if id := routingID(record.RequestID, false); id != "" {
 		fields["usage_id"] = id
 	}
-	p.logRouting("", "codex usage", record.TraceID, record.SelectionID, fields)
+	p.logRouting("", event, record.TraceID, record.SelectionID, fields)
 }
 
 func (p *pluginRuntime) logRouting(callbackID, event, trace, selection string, fields map[string]any) {

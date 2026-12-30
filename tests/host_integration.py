@@ -125,7 +125,7 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
 
     def monitor():
         view = json.loads(api(BASE + '/monitor'))
-        state = view['manual_priority']
+        state = view['manual_priority']['codex']
         assert isinstance(state['revision'], str) and state['revision'], state
         return state, {r['id']: r for r in view['accounts']}
 
@@ -140,7 +140,7 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
 
     def change(account, *, after_poll=False):
         state, rows = monitor()
-        body = {'action': 'clear', 'revision': state['revision']}
+        body = {'provider': 'codex', 'action': 'clear', 'revision': state['revision']}
         if account is not None:
             row = rows[account + '.json']
             assert row['priority_key'] and row['auth_index'] == indices[row['id']], row
@@ -178,7 +178,7 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
     assert status()['usage']['output_tokens'] == 1, status()['usage']
 
     try:
-        api(path, {'action': 'clear', 'revision': selected(None)}, management=False)
+        api(path, {'provider': 'codex', 'action': 'clear', 'revision': selected(None)}, management=False)
         raise AssertionError('ordinary client accepted as management')
     except urllib.error.HTTPError as exc:
         assert exc.code in (401, 403), exc.code
@@ -199,7 +199,7 @@ def run_manual_priority(api, status, wait, configure, resets, failures, messages
     old_revision = selected(lower)
     change(replacement)
     try:
-        api(path, {'action': 'clear', 'revision': old_revision})
+        api(path, {'provider': 'codex', 'action': 'clear', 'revision': old_revision})
         raise AssertionError('stale clear replaced the current choice')
     except urllib.error.HTTPError as exc:
         assert json.loads(exc.read())['code'] == 'stale_priority', exc.code
@@ -230,9 +230,12 @@ def main():
     parser.add_argument('--reset-credits', action='store_true', help='Test manual reset credits using only the synthetic provider')
     parser.add_argument('--early-recovery', action='store_true', help='Test weekly cooldown recovery using normal requests and the synthetic provider')
     parser.add_argument('--manual-priority', action='store_true', help='Test manual routing priority with the isolated synthetic provider')
+    parser.add_argument('--routing-strategy', action='store_true', help='Test routing strategy diagnostics in isolation')
     parser.add_argument('--combo-library', help='Run the isolated Combo delivery-history fixture with this library')
     parser.add_argument('--native-isolated', action='store_true', help='Run natively inside a Linux bubblewrap network namespace')
     args = parser.parse_args()
+    if args.routing_strategy and (args.combo_library or args.warmup_probe or args.reset_credits or args.early_recovery or args.manual_priority):
+        parser.error('--routing-strategy runs separately')
     if args.combo_library and (args.warmup_probe or args.reset_credits or args.early_recovery or args.manual_priority):
         parser.error('--combo-library runs separately')
     if args.manual_priority and (args.warmup_probe or args.reset_credits or args.early_recovery):
@@ -264,6 +267,7 @@ def main():
                           if args.warmup_probe else []), *(['--reset-credits'] if args.reset_credits else []),
                         *(['--early-recovery'] if args.early_recovery else []),
                         *(['--manual-priority'] if args.manual_priority else []),
+                        *(['--routing-strategy'] if args.routing_strategy else []),
                         *(['--combo-library', '/combo-library.so'] if args.combo_library else [])], check=True)
         return
     accounts = {'a-later': [20, 120], 'b-sooner': [20, 20], 'c-third': [20, 60], 'd-backup': [10, 180]}
@@ -729,6 +733,23 @@ api-keys:
         try:
             wait(ready, 'startup')
             wait(lambda: any(m['id'] == MODEL for m in json.loads(api('/v1/models', management=False))['data']), 'model registration')
+            if args.routing_strategy:
+                plugins = json.loads(api('/v0/management/plugins'))['plugins']
+                fields = next(p['config_fields'] for p in plugins if p['id'] == 'quota-first-router')
+                field = next(f for f in fields if f['name'] == 'routing_strategy')
+                assert field['type'] == 'enum' and field['default'] == 'smart', field
+                assert field['enum_values'] == ['smart', 'earliest_reset'], field
+                check_smart(status())
+                for strategy in ('earliest_reset', 'smart'):
+                    api(BASE + '/config', {'routing_strategy': strategy}, 'PATCH')
+                    wait(lambda: ready() and status()['routing_mode'] == strategy, 'strategy change')
+                    for endpoint in ('/status', '/monitor'):
+                        view = json.loads(api(BASE + endpoint))
+                        assert view['routing_mode'] == view['selection_policy'] == strategy, (strategy, endpoint)
+                    assert message() == 'b-sooner', strategy
+                assert not errors, errors
+                print('PASS routing strategy: enum, default, earliest_reset and smart picks and diagnostics', flush=True)
+                return
             if args.combo_library:
                 from combo_history_fixture import run_combo_history
                 run_combo_history(api, wait, messages, upstream_requests, errors, fallback_server)
@@ -1074,7 +1095,7 @@ api-keys:
             listing = json.loads(api('/v0/management/plugins'))
             registered = next(p for p in listing['plugins'] if p['id'] == PLUGIN)
             assert any(menu['path'] == resource for menu in registered['menus']), registered
-            assert [f['name'] for f in registered['config_fields']] == ['warmup_after_reset'], registered
+            assert [f['name'] for f in registered['config_fields']] == ['routing_strategy', 'warmup_after_reset'], registered
             check_smart(status())
             before_monitor = len(quota_calls), len(upstream_requests), status()['picks']
             for _ in range(10):

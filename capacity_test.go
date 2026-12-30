@@ -26,6 +26,8 @@ func TestCapacityBurstRecovery(t *testing.T) {
 			if !recovery {
 				e.recovery = nil
 			}
+			// Isolate capacity recovery from the separate affinity tie-break.
+			e.affinity = affinityMemory{}
 			got := e.pick(r).AuthID
 			if previous != "" && got != previous {
 				switches++
@@ -136,6 +138,90 @@ func TestCapacityActivityFreshness(t *testing.T) {
 	s.learning.baseline = s.learning.baseline.Add(-time.Second)
 	if got := capacityActive(s, testNow, maxAge); got != 0 {
 		t.Fatalf("unmatched reading: %d", got)
+	}
+}
+
+func TestCapacityBusyPollRecalibratesAndGuards(t *testing.T) {
+	e := smartEngine()
+	a := &hostActivity{Epoch: "boot", Active: 4}
+	sample(e, "a", 0, 0, 20, a)
+	poll := func(minute int, used, calls float64) {
+		s := e.states["a"]
+		s.learning.calls = calls
+		s.learning.tokens = calls * 100
+		s.learning.local = testNow.Add(time.Duration(minute)*time.Minute - 2*time.Second)
+		e.states["a"] = s
+		a.Sequence++
+		sample(e, "a", minute, used, 20, a)
+	}
+	poll(1, 13, 1)
+	poll(2, 17, 26)
+	poll(3, 21, 29)
+	poll(4, 23, 28)
+	poll(5, 30, 25)
+	s := e.states["a"]
+	now := testNow.Add(5 * time.Minute)
+	if got := s.learning.capacityCost[0]; got < .2 || got > .4 {
+		t.Fatalf("busy samples did not recover from outlier: %v", got)
+	}
+	load := capacityLoad(s, 25, 21, 4, 0, 0, now)
+	if load >= 27 || load <= 0 {
+		t.Fatalf("burst load %v", load)
+	}
+	if got := capacityLoad(s, 25, 21, 25, 0, 0, now); got != 25*s.learning.points(0, 0) {
+		t.Fatalf("active work discounted: %v", got)
+	}
+	if got := capacityLoad(s, 25, 21, 4, 0, 0, now.Add(evidenceTTL)); got != 25*s.learning.points(0, 0) {
+		t.Fatalf("expired evidence: %v", got)
+	}
+	s.LastError = "failed"
+	if got := capacityLoad(s, 25, 21, 4, 0, 0, now); got != 25*s.learning.points(0, 0) {
+		t.Fatalf("failed evidence: %v", got)
+	}
+	s.LastError = ""
+	s.routingConfirmed = false
+	if got := capacityLoad(s, 25, 21, 4, 0, 0, now); got != 25*s.learning.points(0, 0) {
+		t.Fatalf("unconfirmed evidence: %v", got)
+	}
+	s.routingConfirmed = true
+	a.Active = 0
+	sample(e, "a", 6, 5, 20, a) // refill invalidates the old window evidence
+	if e.states["a"].learning.capacityCost[0] != 0 {
+		t.Fatal("refill retained evidence")
+	}
+}
+
+func TestCapacityBurstPick(t *testing.T) {
+	e, req := pairedRoutes()
+	now := testNow
+	e.now = func() time.Time { return now }
+	s := e.states["a"]
+	*s.Snapshot.FiveHour.Utilization = 73
+	s.routingConfirmed = true
+	s.learning.activity.Active = 4
+	s.learning.capacityCost[0] = .2
+	s.learning.capacityAt[0] = now
+	s.learning.capacityEnd[0] = s.Snapshot.recoveryFive.End
+	e.states["a"] = s
+	end := now.Add(4 * time.Hour)
+	e.states["b"].Snapshot.FiveHour.ResetsAt = &end
+	e.usage.pending = make(map[string]reservation)
+	for i := 0; i < 30; i++ {
+		p := reservation{key: s.usageKey(), authID: "a", index: s.Index, stamp: s.Stamp, until: now.Add(time.Minute)}
+		if i >= 4 {
+			p.finished = now.Add(-time.Second)
+		}
+		e.usage.pending[fmt.Sprint(i)] = p
+		if i == 24 && e.pick(req).AuthID != "a" {
+			t.Fatalf("25 reservations: %+v", e.last)
+		}
+	}
+	if e.pick(req).AuthID != "a" {
+		t.Fatalf("30 reservations: %+v", e.last)
+	}
+	*s.Snapshot.FiveHour.Utilization = 96
+	if e.pick(req).AuthID != "b" {
+		t.Fatalf("genuine pressure: %+v", e.last)
 	}
 }
 

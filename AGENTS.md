@@ -1,13 +1,14 @@
-# Quota First Router project memory
+# Quota First Router
 
-## Live preview before release
+## Purpose
+Most subscriptions are shared. Maximize useful tokens served before quota resets or others consume it. Prefer quota likely to disappear first. Treat outside use as an estimate, not proof. When the benefit of switching is small, stay on the current account to preserve cache reuse.
 
-- After each change to the plugin or monitor, run the focused checks and qualify a versioned preview. As soon as it is ready, deploy it automatically to the locally installed **native (non-Docker) CLIProxyAPI**. Do not wait for ordinary inference requests or streams to finish, drain traffic, or ask for a quiet traffic window. Use a hot reload; keep the guards against concurrent management changes and unsafe state transitions.
-- Verify that the preview loaded and that unrelated settings are unchanged. Keep the previous library and rollback details; never overwrite a loaded native library.
-- Tell the user where to review it in the UI. Do not tag, publish a GitHub release, or update the public store until the user confirms that they manually verified the preview and explicitly approves the release.
+Respect pins and provider limits. Route from cached data without waiting for quota checks. Keep requests moving and recover automatically when eligible. Keep the design simple; justify provider differences and complexity with traffic and tests. No legacy interfaces during development; preserve user data.
 
-## Keep dashboard help current
+## Monitor
+Show quota left, reset times, the latest pick and why, and anything needing action. Keep diagnostics in activity/history. No settings or extra analytics panels. **Selected** means a plugin pick, not proof of service. **Last read** is the latest successful check across accounts, not a page refresh or a check of every account.
 
-- The **How it works** drawer is embedded in `web/monitor.html` and ships with the same plugin build as the dashboard. Keep it in sync with `docs/monitor.md` in the same change whenever routing, warmup, filters, labels, or refresh behavior changes. Do not fetch help from an external site or add settings to the monitor.
-- Use plain words, the labels users actually see, and a short everyday example for each topic. Explain what the plugin can prove: **Selected** is a plugin pick, not proof of which account served the request; **Last read** is the latest successful quota check across monitored accounts, not when the page loaded or when every account was checked.
-- The guide must be available without access to private diagnostics and must not request quota, inference, or account data when opened. Keep it keyboard-accessible, closable with Escape, and usable on small screens and in both themes. Test the guide when changing its behavior or layout.
+Keep embedded **How it works** (`web/monitor.html`) and `docs/monitor.md` in sync with behavior and labels. Use plain examples. Help must work without private data or network calls, with keyboard and Escape, on phones and in both themes. Test guide changes.
+
+## Native previews
+After plugin or monitor changes, qualify a versioned preview and hot reload local native CLIProxyAPI automatically. Follow `docs/operations.md`. Never drain or wait for inference. Guard management writes and unsafe transitions. Keep the previous library and rollback details; never overwrite a loaded library. Verify the version, traffic and unchanged unrelated settings. Leave combos alone. Tell the user where to review. No tag, public release or store update without manual verification and explicit approval.

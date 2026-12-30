@@ -69,7 +69,7 @@ func (p *pluginRuntime) handle(method string, raw []byte) []byte {
 		}
 		if e := p.active.Load(); e != nil {
 			pick := e.pick(req.SchedulerPickRequest)
-			if providerOnly(req.SchedulerPickRequest, "codex") {
+			if providerOnly(req.SchedulerPickRequest, "codex") || providerOnly(req.SchedulerPickRequest, claudeProvider) {
 				p.logPick(req.HostCallbackID, req.SchedulerPickRequest, pick)
 			}
 			return success(pick)
@@ -114,12 +114,14 @@ func (p *pluginRuntime) configure(cfg config) {
 			e.warmupError = err.Error() // fixed, non-secret error codes only
 		}
 	}
+	e.claude.fetcher = &httpClaudeFetcher{client: p.fetcher.client, endpoint: claudeUsageURL}
 	ctx, cancel := context.WithCancel(context.Background())
 	e.resetCtx = ctx
 	e.resetProvider = &resetProvider{client: p.fetcher.client, endpoint: codexResetCreditsURL}
 	e.resetCPA = openCPAConnection(cfg)
 	if e.resetCPA != nil {
 		e.openPriority()
+		e.claude.openPriority()
 		e.loadProfiles()
 		e.loadRestrictions()
 	}
@@ -144,9 +146,15 @@ func (p *pluginRuntime) configure(cfg config) {
 			e.warmup.run(ctx, e)
 		}()
 	}
+	claudeDone := make(chan struct{})
+	go func() {
+		defer close(claudeDone)
+		e.claude.run(ctx) // recovers its own panics
+	}()
 	go func() {
 		defer close(done)
 		defer e.closePriority()
+		defer e.claude.closePriority()
 		historyDone := make(chan struct{})
 		go func() { defer close(historyDone); e.archive.run(ctx, e.now) }()
 		defer func() { cancel(); <-historyDone }()
@@ -158,6 +166,10 @@ func (p *pluginRuntime) configure(cfg config) {
 			if warmupDone != nil {
 				<-warmupDone
 			}
+		}()
+		defer func() {
+			cancel()
+			<-claudeDone
 		}()
 		defer func() {
 			if recover() != nil {
@@ -196,6 +208,7 @@ func registration() any {
 		pluginabi.SchemaVersion,
 		pluginapi.Metadata{Name: pluginID, Version: buildVersion, Author: "kazimshah39", GitHubRepository: "https://github.com/kazimshah39/quota-first-router",
 			ConfigFields: []pluginapi.ConfigField{
+				{Name: "routing_strategy", Type: pluginapi.ConfigFieldTypeEnum, Default: smartMode, EnumValues: []string{smartMode, earliestResetMode}, Description: "Codex only. Smart Routing (recommended for shared accounts) considers estimated usage and resets. Earliest Reset uses confirmed reset times without forecasts."},
 				// Expert and setup keys are edited in JSON or YAML.
 				{Name: "warmup_after_reset", Type: pluginapi.ConfigFieldTypeBoolean, Default: false, Description: "Start idle five-hour Codex windows with a small request. Default model: GPT-6 Luna. Uses a little quota."},
 			}},

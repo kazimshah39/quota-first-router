@@ -147,17 +147,21 @@ func (u *localUsage) demand(now time.Time) (float64, float64) {
 	return min(10000, max(0.1, 5*calls/weight)), tokens / calls
 }
 
-func (u *localUsage) counts(now time.Time) map[string]int {
+// Completed counts are a subset of total counts.
+func (u *localUsage) counts(now time.Time) (map[string]int, map[string]int) {
 	if len(u.pending) == 0 {
-		return nil
+		return nil, nil
 	}
-	counts := make(map[string]int)
+	counts, completed := make(map[string]int), make(map[string]int)
 	for _, p := range u.pending {
 		if now.Before(p.until) {
 			counts[p.key]++
+			if !p.finished.IsZero() {
+				completed[p.key]++
+			}
 		}
 	}
-	return counts
+	return counts, completed
 }
 
 func (u *localUsage) prune(now time.Time, key string, started time.Time) {

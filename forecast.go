@@ -50,7 +50,7 @@ func (e *engine) loadProfiles() {
 			return
 		}
 	}
-	e.observations.incident("", "smart", "profile_read_failed", e.now())
+	e.observations.incident("codex", "", "smart", "profile_read_failed", e.now())
 }
 
 // Only the sequential quota worker touches profiles. Reuse the exclusive
@@ -61,7 +61,7 @@ func (e *engine) saveProfiles() {
 	}
 	data, err := json.Marshal(e.profiles)
 	if err != nil || len(data) > 8<<20 || writePrivateState(e.manual.root, profileFile, data) != nil {
-		e.observations.incident("", "smart", "profile_write_failed", e.now())
+		e.observations.incident("codex", "", "smart", "profile_write_failed", e.now())
 		return
 	}
 	e.dirtyProfiles = false
@@ -174,6 +174,10 @@ type memberLearning struct {
 	windows         [2]consumption
 	// Estimated points per completed request and its typical token size.
 	cost, size [2]float64
+	// Busy-interval estimates are limited to the exact window and expire.
+	capacityCost, capacityCalls [2]float64
+	capacityEnd                 [2]int64
+	capacityAt                  [2]time.Time
 }
 
 func readings(q *quotaSnapshot) [2]*quotaReading {
@@ -195,6 +199,7 @@ func (e *engine) learn(s *accountState, prev accountState, reply routingReply, s
 		*l = memberLearning{activity: *a, baseline: q.ReadAt, local: q.ReadAt}
 		return
 	}
+	completedBeforePoll := !started.Before(l.local)
 	busy := a.Active != 0 || l.activity.Active != 0 || a.Sequence != l.activity.Sequence
 	if busy {
 		l.local = q.ReadAt
@@ -206,9 +211,23 @@ func (e *engine) learn(s *accountState, prev accountState, reply routingReply, s
 		c := &l.windows[i]
 		if w == nil || b == nil || w.End != b.End || w.End <= q.ReadAt.Unix() || w.Used < b.Used || w.Used >= 100 {
 			*c = consumption{}
+			l.capacityCost[i], l.capacityCalls[i], l.capacityEnd[i], l.capacityAt[i] = 0, 0, 0, time.Time{}
 			continue
 		}
 		delta := w.Used - b.Used
+		if busy && l.calls > 0 && l.tokens > 0 && delta > 0 && completedBeforePoll {
+			// The quota delta may include other traffic; it is an upper
+			// estimate for these completed calls, not an outside-use sample.
+			cost := min(10, delta/l.calls)
+			if l.capacityEnd[i] != w.End || l.capacityCost[i] <= 0 || q.ReadAt.Sub(l.capacityAt[i]) >= evidenceTTL {
+				l.capacityCost[i], l.capacityCalls[i] = cost, l.calls
+			} else {
+				weight := min(100, l.capacityCalls[i])
+				l.capacityCost[i] = (l.capacityCost[i]*weight + cost*l.calls) / (weight + l.calls)
+				l.capacityCalls[i] = weight + l.calls
+			}
+			l.capacityEnd[i], l.capacityAt[i] = w.End, q.ReadAt
+		}
 		if clean && l.calls == 0 {
 			c.observe(q.ReadAt, elapsed, delta, e.profile(q), i)
 			e.dirtyProfiles = true

@@ -25,6 +25,21 @@ func capacityActive(s accountState, now time.Time, maxAge time.Duration) int {
 	return max(0, s.learning.activity.Active)
 }
 
+// Completed reservations can use a recent same-window measurement. Active
+// work and missing or invalid measurements retain the normal full estimate.
+func capacityLoad(s accountState, total, completed, active, i int, typical float64, now time.Time) float64 {
+	count := max(total, active)
+	completed = min(max(0, completed), max(0, count-active))
+	cost := s.learning.points(i, typical)
+	measured := s.learning.capacityCost[i]
+	w := readings(s.Snapshot)[i]
+	age := now.Sub(s.learning.capacityAt[i])
+	if w == nil || w.End <= now.Unix() || w.End != s.learning.capacityEnd[i] || age < 0 || age >= evidenceTTL || measured <= 0 || s.LastError != "" || !s.routingConfirmed || s.RoutingStatus != "" || !s.learning.baseline.Equal(s.Snapshot.ReadAt) {
+		measured = cost
+	}
+	return float64(count-completed)*cost + float64(completed)*measured
+}
+
 func capacityReset(w *quotaWindow) time.Time {
 	if w == nil || w.ResetsAt == nil {
 		return time.Time{}
@@ -32,13 +47,13 @@ func capacityReset(w *quotaWindow) time.Time {
 	return *w.ResetsAt
 }
 
-func (h capacityRecovery) applies(s accountState, count int, typical float64, now time.Time) bool {
+func (h capacityRecovery) applies(s accountState, count, completed, active int, typical float64, now time.Time) bool {
 	q := s.Snapshot
 	if !now.Before(h.until) || q == nil || s.Index != h.index || s.Stamp != h.stamp || q.Identity != h.identity || q.warmupAccountKey != h.member || capacityReset(q.FiveHour) != h.fiveReset || capacityReset(q.weeklyPriorityWindow) != h.weeklyReset || (!h.fiveReset.IsZero() && !now.Before(h.fiveReset)) || (!h.weeklyReset.IsZero() && !now.Before(h.weeklyReset)) {
 		return false
 	}
 	for i, w := range []*quotaWindow{q.FiveHour, q.weeklyPriorityWindow} {
-		if w != nil && w.Utilization != nil && 100-*w.Utilization < float64(count+2)*s.learning.points(i, typical) {
+		if w != nil && w.Utilization != nil && 100-*w.Utilization < capacityLoad(s, count, completed, active, i, typical, now)+2*s.learning.points(i, typical) {
 			return true
 		}
 	}
@@ -51,7 +66,8 @@ func (e *engine) updateCapacityRecovery(req pluginapi.SchedulerPickRequest, d de
 		found := false
 		for _, s := range e.states {
 			if s.usageKey() == key.member {
-				found = h.applies(s, max(r.pending[key.member], capacityActive(s, now, r.maxAge)), r.typical, now)
+				active := capacityActive(s, now, r.maxAge)
+				found = h.applies(s, max(r.pending[key.member], active), r.completed[key.member], active, r.typical, now)
 				break
 			}
 		}

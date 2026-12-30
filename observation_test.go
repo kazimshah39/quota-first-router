@@ -20,10 +20,10 @@ func TestObservationBoundsAndCoalescing(t *testing.T) {
 		d.Excluded = append(d.Excluded, "synthetic")
 	}
 	for i := 0; i < 450; i++ {
-		o.recordDecision(d, "gpt-test\n", false, testNow.Add(time.Duration(i)*time.Second))
-		o.incident(fmt.Sprint(i), "quota", "quota_http_503", testNow)
+		o.recordDecision("codex", d, "gpt-test\n", false, testNow.Add(time.Duration(i)*time.Second))
+		o.incident("codex", fmt.Sprint(i), "quota", "quota_http_503", testNow)
 	}
-	o.incident("449", "quota", "quota_http_503", testNow.Add(time.Minute))
+	o.incident("codex", "449", "quota", "quota_http_503", testNow.Add(time.Minute))
 	s := o.snapshot()
 	if len(s.Decisions) != 200 || len(s.Incidents) != 200 || s.DecisionEvictions != 250 || s.IncidentEvictions != 250 {
 		t.Fatalf("bad bounds: %+v", s)
@@ -37,7 +37,7 @@ func TestObservationBoundsAndCoalescing(t *testing.T) {
 	if len(o.active) > 200 {
 		t.Fatal("coalescing map grew unbounded")
 	}
-	o.incident("449", "quota", "recovered", testNow.Add(2*time.Minute))
+	o.incident("codex", "449", "quota", "recovered", testNow.Add(2*time.Minute))
 	s = o.snapshot()
 	if s.Incidents[0].Code != "recovered" || s.Incidents[0].Count != 1 {
 		t.Fatal("recovery hidden")
@@ -149,7 +149,7 @@ func TestMonitorHealthLifecycleAndRedaction(t *testing.T) {
 	defer p.stop()
 	p.configure(cfg)
 	first := p.active.Load().observations.epoch
-	p.active.Load().observations.recordDecision(decision{}, "test", false, testNow)
+	p.active.Load().observations.recordDecision("codex", decision{}, "test", false, testNow)
 	p.configure(cfg)
 	if p.active.Load().observations.epoch == first || len(p.active.Load().observations.snapshot().Decisions) != 0 {
 		t.Fatal("epoch/history not reset")
@@ -183,7 +183,7 @@ func TestMonitorConcurrentSnapshots(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 300; i++ {
 				e.pick(fixtureRequest())
-				e.observations.incident("a", "quota", "quota_http_503", testNow)
+				e.observations.incident("codex", "a", "quota", "quota_http_503", testNow)
 				raw, err := json.Marshal(e.monitor())
 				if err != nil || len(raw) > 8*1024*1024 {
 					t.Error("snapshot encode/bound")
@@ -241,7 +241,7 @@ func TestObservationDetachedEpochAndStarting(t *testing.T) {
 	if o.epoch == newObservation(testNow).epoch {
 		t.Fatal("same-clock epoch collision")
 	}
-	o.recordDecision(decision{Candidates: []candidateNote{{ID: "a"}}, Excluded: []string{"b"}}, "test", false, testNow)
+	o.recordDecision("codex", decision{Candidates: []candidateNote{{ID: "a"}}, Excluded: []string{"b"}}, "test", false, testNow)
 	s := o.snapshot()
 	s.Decisions[0].Decision.Candidates[0].ID = "mutated"
 	s.Decisions[0].Decision.Excluded[0] = "mutated"

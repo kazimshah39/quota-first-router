@@ -186,7 +186,7 @@ def main():
             assert response.headers.get('Cache-Control')=='no-store' and response.headers.get('X-Content-Type-Options')=='nosniff' and "frame-ancestors 'self'" in response.headers.get('Content-Security-Policy','')
             registered=next(p for p in listing['plugins'] if p['id']=='quota-first-router')
             assert any(menu['path']==resource for menu in registered['menus'])
-            assert [f['name'] for f in registered['config_fields']]==['warmup_after_reset'],registered
+            assert [f['name'] for f in registered['config_fields']]==['routing_strategy', 'warmup_after_reset'],registered
             assert status()['last_decision']['reason']=='smart_reset'
             for path in (resource,monitor_path):
                 req=urllib.request.Request(f'http://127.0.0.1:{port}'+path,data=b'{}',headers={'Authorization':'Bearer synthetic-management-key'},method='POST')

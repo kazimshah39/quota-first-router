@@ -43,10 +43,10 @@ func manualFixture(t *testing.T) (*engine, *time.Time, priorityAction) {
 	a.Snapshot.weeklyPriorityWindow = &a.Snapshot.Weekly
 	e.states["a"] = a
 	v := e.monitor()
-	if v.ManualPriority == nil || v.Accounts[1].PriorityKey == "" {
+	if v.ManualPriority["codex"] == nil || v.Accounts[1].PriorityKey == "" {
 		t.Fatal("missing action")
 	}
-	return e, &now, priorityAction{Action: "set", Index: s.Index, Revision: v.ManualPriority.Revision, Key: v.Accounts[1].PriorityKey}
+	return e, &now, priorityAction{Provider: "codex", Action: "set", Index: s.Index, Revision: v.ManualPriority["codex"].Revision, Key: v.Accounts[1].PriorityKey}
 }
 
 func TestManualPriorityAfterPoll(t *testing.T) {
@@ -131,7 +131,7 @@ func TestManualPriorityAdmission(t *testing.T) {
 		return p.management(pluginapi.ManagementRequest{Path: manualPriorityPath, Method: method, Headers: http.Header{"Content-Type": {content}}, Body: body}).StatusCode
 	}
 	raw, _ := json.Marshal(action)
-	if post(raw, "GET", "application/json") != 405 || post(raw, "POST", "text/plain") != 400 || post([]byte(`{"action":"clear","revision":"bad","extra":true}`), "POST", "application/json") != 400 {
+	if post(raw, "GET", "application/json") != 405 || post(raw, "POST", "text/plain") != 400 || post([]byte(`{"provider":"codex","action":"clear","revision":"bad","extra":true}`), "POST", "application/json") != 400 {
 		t.Fatal("invalid request")
 	}
 	stale := action
@@ -175,7 +175,7 @@ func TestManualPriorityAdmission(t *testing.T) {
 	e.states["d"] = d
 	e.reconcilePriority("d")
 	want("a", "smart_reset")
-	if !e.monitor().ManualPriority.Paused {
+	if !e.monitor().ManualPriority["codex"].Paused {
 		t.Fatal("temporary error removed choice")
 	}
 	d.LastError = ""
@@ -225,7 +225,7 @@ func TestManualPriorityTerminalConditions(t *testing.T) {
 			e.reconcilePriority("")
 			e.closePriority()
 			e.openPriority()
-			if v := e.monitor().ManualPriority; v == nil || v.Index != "" || e.manual.choice.ID != "" {
+			if v := e.monitor().ManualPriority["codex"]; v == nil || v.Index != "" || e.manual.choice.ID != "" {
 				t.Fatal("restored after", reason)
 			}
 		})
@@ -262,7 +262,7 @@ func TestManualPriorityIdleThenFixed(t *testing.T) {
 		t.Fatal(status)
 	}
 	observe(now.Add(time.Minute), now.Add(warmupWindow+time.Minute))
-	if e.preferredLocked(*now) != "d" || e.monitor().ManualPriority.Until != nil {
+	if e.preferredLocked(*now) != "d" || e.monitor().ManualPriority["codex"].Until != nil {
 		t.Fatal("idle horizon became a deadline")
 	}
 	fixed := now.Add(warmupWindow + 10*time.Second)
@@ -270,7 +270,7 @@ func TestManualPriorityIdleThenFixed(t *testing.T) {
 	observe(now.Add(time.Minute), fixed)
 	e.closePriority()
 	e.openPriority()
-	if v := e.monitor().ManualPriority; v == nil || v.Until == nil || !v.Until.Equal(fixed) || v.Paused {
+	if v := e.monitor().ManualPriority["codex"]; v == nil || v.Until == nil || !v.Until.Equal(fixed) || v.Paused {
 		t.Fatalf("lost active deadline %+v", v)
 	}
 	observe(now.Add(time.Minute), fixed.Add(2*time.Second))
@@ -366,7 +366,7 @@ func TestManualPriorityStartupRoster(t *testing.T) {
 				h.entries = []pluginapi.HostAuthFileEntry{entry}
 				e.refreshQuota(t.Context())
 			case "clear":
-				if status, _ := e.changePriority(priorityAction{Action: "clear", Revision: e.manual.revision}); status != 200 {
+				if status, _ := e.changePriority(priorityAction{Provider: "codex", Action: "clear", Revision: e.manual.revision}); status != 200 {
 					t.Fatal(status)
 				}
 			default:

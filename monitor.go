@@ -20,7 +20,8 @@ const resourcePath = "/v0/resource/plugins/" + pluginID + "/monitor"
 const monitorAccountLimit = 1000
 
 type monitorAccount struct {
-	Smart                 smartView      `json:"smart"`
+	Provider              string         `json:"provider"`
+	Smart                 *smartView     `json:"smart,omitempty"` // Codex only
 	ID                    string         `json:"id"`
 	Email                 string         `json:"email,omitempty"`
 	Priority              *int           `json:"priority,omitempty"`
@@ -42,35 +43,36 @@ type monitorAccount struct {
 	CanCheckResets        bool           `json:"can_check_resets,omitempty"`
 }
 type monitorSnapshot struct {
-	RoutingMode       string              `json:"routing_mode"`
-	ManualPriority    *priorityView       `json:"manual_priority,omitempty"`
-	Version           string              `json:"version"`
-	SelectionPolicy   string              `json:"selection_policy"`
-	Usage             usageTotals         `json:"usage"`
-	ServerTime        time.Time           `json:"server_time"`
-	Mode              string              `json:"mode"`
-	State             string              `json:"state"`
-	MaxAgeSeconds     float64             `json:"max_age_seconds"`
-	PollInterval      string              `json:"poll_interval"`
-	ListError         string              `json:"list_error,omitempty"`
-	WorkerFailed      bool                `json:"worker_failed"`
-	WarmupError       string              `json:"warmup_error,omitempty"`
-	Accounts          []monitorAccount    `json:"accounts"`
-	TotalAccounts     int                 `json:"total_accounts"`
-	AccountsTruncated int                 `json:"accounts_truncated"`
-	FreshAccounts     int                 `json:"fresh_accounts"`
-	Picks             uint64              `json:"picks"`
-	Routed            uint64              `json:"routed"`
-	History           observationSnapshot `json:"history"`
+	RoutingMode string `json:"routing_mode"`
+	// Keyed by provider; a provider is omitted when its choice is unavailable.
+	ManualPriority    map[string]*priorityView `json:"manual_priority,omitempty"`
+	Version           string                   `json:"version"`
+	SelectionPolicy   string                   `json:"selection_policy"`
+	Usage             usageTotals              `json:"usage"`
+	ServerTime        time.Time                `json:"server_time"`
+	Mode              string                   `json:"mode"`
+	State             string                   `json:"state"`
+	MaxAgeSeconds     float64                  `json:"max_age_seconds"`
+	PollInterval      string                   `json:"poll_interval"`
+	ListError         string                   `json:"list_error,omitempty"`
+	WorkerFailed      bool                     `json:"worker_failed"`
+	WarmupError       string                   `json:"warmup_error,omitempty"`
+	Accounts          []monitorAccount         `json:"accounts"`
+	TotalAccounts     int                      `json:"total_accounts"`
+	AccountsTruncated int                      `json:"accounts_truncated"`
+	FreshAccounts     int                      `json:"fresh_accounts"`
+	Picks             uint64                   `json:"picks"`
+	Routed            uint64                   `json:"routed"`
+	History           observationSnapshot      `json:"history"`
 }
 
 func (e *engine) monitor() monitorSnapshot {
 	now := e.now()
-	s := monitorSnapshot{Version: buildVersion, RoutingMode: smartMode, SelectionPolicy: smartMode, ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
+	s := monitorSnapshot{Version: buildVersion, RoutingMode: e.cfg.strategy(), SelectionPolicy: e.cfg.strategy(), ServerTime: now, Mode: "active", MaxAgeSeconds: e.cfg.MaxAge.Seconds(), PollInterval: e.cfg.PollInterval.String(), Accounts: []monitorAccount{}, WorkerFailed: e.failed.Load(), Picks: e.picks.Load(), Routed: e.routed.Load()}
 	e.mu.RLock()
 	s.ListError = e.listErr
 	s.Usage = e.usage.totals
-	s.ManualPriority = e.priorityViewLocked(now)
+	codexPriority := e.priorityViewLocked(now)
 	s.WarmupError = e.warmupError
 	s.TotalAccounts = len(e.states)
 	ids := make([]string, 0, len(e.states))
@@ -82,7 +84,7 @@ func (e *engine) monitor() monitorSnapshot {
 		}
 	}
 	sort.Strings(ids)
-	reserved := e.usage.counts(now)
+	reserved, _ := e.usage.counts(now)
 	for _, id := range ids[:min(len(ids), monitorAccountLimit)] {
 		a := e.states[id]
 		fresh := a.LastError == "" && a.Snapshot != nil && warmupFresh(*a.Snapshot, now, min(e.cfg.MaxAge, 2*time.Minute))
@@ -120,16 +122,20 @@ func (e *engine) monitor() monitorSnapshot {
 		}
 		routingStatus, routingUntil := monitorRouting(a.RoutingStatus, a.RoutingUntil, now)
 		var priorityKey string
-		if s.ManualPriority != nil && a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] == 1 && e.canPrioritizeLocked(a, now) {
+		if codexPriority != nil && a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] == 1 && e.canPrioritizeLocked(a, now) {
 			priorityKey = a.priorityKey
 		}
-		view := a.view(now, e.cfg.MaxAge)
-		view.Reserved = reserved[a.usageKey()]
-		if a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] > 1 {
-			view = smartView{Status: "unavailable"}
+		var view *smartView
+		if e.cfg.strategy() == smartMode {
+			v := a.view(now, e.cfg.MaxAge)
+			v.Reserved = reserved[a.usageKey()]
+			if a.Snapshot != nil && members[a.Snapshot.warmupAccountKey] > 1 {
+				v = smartView{Status: "unavailable"}
+			}
+			view = &v
 		}
 		s.Accounts = append(s.Accounts, monitorAccount{
-			Smart: view, ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures,
+			Provider: "codex", Smart: view, ID: id, Email: a.Email, Priority: a.Priority, Index: a.Index, Error: a.LastError, Failures: a.Failures,
 			NextRefresh: a.NextRefresh, Quota: a.Snapshot, Availability: "unknown",
 			RoutingStatus: routingStatus, RoutingUntil: routingUntil,
 			WarmupStatus: status, WarmupCooldownUntil: cooldownUntil, FiveHourIdle: idle,
@@ -152,6 +158,23 @@ func (e *engine) monitor() monitorSnapshot {
 		}
 		a.Quota, a.QuotaDetailsTruncated = monitorQuota(a.Quota)
 	}
+	claude := e.claude.view(now)
+	s.TotalAccounts += len(claude.rows)
+	for _, a := range claude.rows[:min(len(claude.rows), monitorAccountLimit-len(s.Accounts))] {
+		if q := a.Quota; q != nil && !now.Before(q.ReadAt) && now.Sub(q.ReadAt) < claudeReadingTTL {
+			s.FreshAccounts++
+		}
+		s.Accounts = append(s.Accounts, a)
+	}
+	for provider, view := range map[string]*priorityView{"codex": codexPriority, claudeProvider: claude.priority} {
+		if view == nil {
+			continue
+		}
+		if s.ManualPriority == nil {
+			s.ManualPriority = map[string]*priorityView{}
+		}
+		s.ManualPriority[provider] = view
+	}
 	s.AccountsTruncated = max(0, s.TotalAccounts-len(s.Accounts))
 	s.History = e.observations.snapshot()
 	s.State = "healthy"
@@ -165,7 +188,8 @@ func (e *engine) monitor() monitorSnapshot {
 			s.State = "degraded"
 		}
 	}
-	if s.AccountsTruncated > 0 || s.ListError != "" {
+	// A Claude fault needs attention but leaves Codex routing working.
+	if s.AccountsTruncated > 0 || s.ListError != "" || claude.problem {
 		s.State = "degraded"
 	}
 	if s.WorkerFailed {

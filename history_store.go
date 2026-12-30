@@ -104,6 +104,9 @@ func (a *routingArchive) open(root *os.Root, now time.Time) {
 }
 
 func (a *routingArchive) add(x routeEvent) {
+	if x.Provider == "" {
+		x.Provider = "codex"
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.slots == nil {

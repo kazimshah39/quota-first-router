@@ -64,12 +64,12 @@ button:disabled { opacity: .55; cursor: wait; }
 #login label { display: block; margin-bottom: 4px; }
 .login-controls input { flex: 1; min-width: 130px; }
 .small, .detail { font-size: 12px; }
-#priority-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-block: 10px; padding: 7px 10px; background: var(--priority-bg); border-radius: 9px; font-size: 12px; }
-#priority-notice p { flex: 1 1 28ch; min-width: 0; }
-#priority-notice strong, #priority-clear { color: var(--priority); }
-#priority-detail { display: block; color: var(--muted); }
-#priority-clear { font-weight: 600; }
-#priority-clear:hover { border-color: currentColor; }
+.priority-notice { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; margin-block: 10px; padding: 7px 10px; background: var(--priority-bg); border-radius: 9px; font-size: 12px; }
+.priority-notice p { flex: 1 1 28ch; min-width: 0; }
+.priority-notice strong, .priority-clear { color: var(--priority); }
+.priority-detail { display: block; color: var(--muted); }
+.priority-clear { font-weight: 600; }
+.priority-clear:hover { border-color: currentColor; }
 #priority-message:not(:empty) { margin-block: 6px; font-size: 12px; }
 .quota-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; }
 .quota-filters button { min-height: 34px; padding: 5px 10px; border: 0; background: transparent; color: var(--muted); font-size: 13px; font-weight: 550; }
@@ -116,7 +116,9 @@ button:disabled { opacity: .55; cursor: wait; }
 #coverage:not([hidden]) { margin-bottom: 6px; }
 .account { min-width: 0; min-height: 52px; padding-block: 7px; scroll-margin-top: 42px; }
 .account + .account { border-top: 1px solid var(--line); }
-.account:last-child { border-radius: 0 0 12px 12px; }
+.account-group:last-child .account:last-child { border-radius: 0 0 12px 12px; }
+.account-group + .account-group { border-top: 1px solid var(--line); }
+.group-head { padding: 9px var(--gutter) 3px; font-size: 13px; font-weight: 700; }
 .account:hover, .account:focus-within { background: var(--bg); }
 .account[data-selected="true"] { background: var(--selected); box-shadow: inset 3px 0 var(--selected-ink); }
 .account-head { grid-area: 1 / 1; min-width: 0; }
@@ -129,7 +131,7 @@ button:disabled { opacity: .55; cursor: wait; }
 .priority-pin svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .priority-pin:hover, .priority-pin[aria-pressed="true"] { background: var(--priority-bg); color: var(--priority); }
 .priority-pin[aria-pressed="true"] svg { fill: currentColor; }
-.priority-pin[aria-disabled="true"], #priority-clear[aria-disabled="true"] { opacity: .6; cursor: wait; }
+.priority-pin[aria-disabled="true"], .priority-clear[aria-disabled="true"] { opacity: .6; cursor: wait; }
 .quota-alert { display: grid; place-items: center; width: 14px; height: 14px; color: var(--red); border: 1px solid currentColor; border-radius: 50%; font-size: 10px; font-weight: 700; line-height: 1; }
 .account-meta { color: var(--muted); font-size: 12px; }
 .badge { flex: none; border-radius: 12px; background: var(--selected); color: var(--selected-ink); font-size: 11px; padding: 2px 7px; white-space: nowrap; }
@@ -153,7 +155,7 @@ button:disabled { opacity: .55; cursor: wait; }
 .reset-badge svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .reset-badge[data-available="true"] { color: var(--selected-ink); background: var(--selected); }
 button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selected-ink); }
-@media (pointer: coarse) { .priority-pin, #priority-clear, button.reset-badge { min-width: 44px; min-height: 36px; } }
+@media (pointer: coarse) { .priority-pin, .priority-clear, button.reset-badge { min-width: 44px; min-height: 36px; } }
 .reset-dialog { width: min(440px, calc(100% - 32px)); color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; }
 .reset-dialog::backdrop { background: rgb(0 0 0 / .45); }
 .reset-dialog p { margin: 8px 0; }
@@ -220,12 +222,11 @@ button.reset-badge:hover { color: var(--selected-ink); border-color: var(--selec
   .filter-count { margin-inline-start: 4px; }
   .column-head { display: none; }
   .account { grid-template-columns: minmax(0, 1fr) 44px 44px; padding: 7px 10px; gap: 3px 2px; }
-  .account:first-child { border-radius: 12px 12px 0 0; }
   .forecast { margin-top: 0; }
-  .account:only-child { border-radius: 12px; }
   .account .quota-name { display: inline; }
   .account .reset-badge { grid-area: 1 / 2; }
   .account .priority-pin { grid-area: 1 / 3; }
+  .account[data-provider="claude"] .account-head { grid-column: 1 / 3; }
   .account .quota-reading, .account[data-monthly] .quota-reading { grid-column: 1 / -1; grid-template-columns: minmax(0, 1fr) 6em; font-size: 12px; }
   .quota-bar { height: 5px; }
   .quota-value::after { content: ' left'; font-size: 11px; font-weight: 400; }

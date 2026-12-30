@@ -29,16 +29,17 @@ type decision struct {
 }
 
 type ranking struct {
-	startup           *startupRestrictions
-	model, previous   string
-	overloads         map[routeKey]time.Time
-	maxAge            time.Duration
-	preferred, recent string
-	plans             map[string]projection
-	busy              map[string]bool
-	pending           map[string]int
-	typical           float64
-	recovery          map[routeKey]capacityRecovery
+	startup            *startupRestrictions
+	model, previous    string
+	strategy           string
+	overloads          map[routeKey]time.Time
+	maxAge             time.Duration
+	preferred, recent  string
+	plans              map[string]projection
+	busy               map[string]bool
+	pending, completed map[string]int
+	typical            float64
+	recovery           map[routeKey]capacityRecovery
 }
 
 type ranked struct {
@@ -64,23 +65,24 @@ func (r ranking) rank(n candidateNote, state accountState, now time.Time, trial 
 	}
 	result.recent = r.recent == key && state.LastError == "" && state.RoutingStatus == "" && !r.busy[key]
 	result.overloaded = now.Before(r.overloads[routeKey{key, r.model}])
-	if p, ok := r.plans[n.ID]; ok && p.snapshot == q && now.Before(p.until) && state.LastError == "" && state.RoutingStatus == "" && !r.busy[key] && state.learning.activity.Epoch != "" {
+	if p, ok := r.plans[n.ID]; r.strategy != earliestResetMode && ok && p.snapshot == q && now.Before(p.until) && state.LastError == "" && state.RoutingStatus == "" && !r.busy[key] && state.learning.activity.Epoch != "" {
 		result.gain = p.gain
 		result.estimate = p.estimate
 		result.horizonMinutes = p.horizonMinutes
 		result.deadline = p.deadline
 	}
-	count := max(r.pending[key], capacityActive(state, now, r.maxAge))
+	active := capacityActive(state, now, r.maxAge)
+	count := max(r.pending[key], active)
 	result.pending = count
 	if count > 0 {
 		for i, w := range []*quotaWindow{q.FiveHour, q.weeklyPriorityWindow} {
-			if w != nil && w.Utilization != nil && 100-*w.Utilization < float64(count+1)*state.learning.points(i, r.typical) {
+			if w != nil && w.Utilization != nil && 100-*w.Utilization < capacityLoad(state, count, r.completed[key], active, i, r.typical, now)+state.learning.points(i, r.typical) {
 				result.tight = true
 			}
 		}
 	}
 	if hold, ok := r.recovery[routeKey{key, r.model}]; ok {
-		result.recovering = hold.applies(state, count, r.typical, now)
+		result.recovering = hold.applies(state, count, r.completed[key], active, r.typical, now)
 	}
 	return result
 }

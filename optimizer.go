@@ -55,7 +55,7 @@ type option struct {
 	projection
 }
 
-func project(id string, s accountState, now time.Time, typical float64, reserved int) option {
+func project(id string, s accountState, now time.Time, typical float64, reserved, completed, active int) option {
 	q := s.Snapshot
 	o := option{id: id, projection: projection{snapshot: q, until: q.ReadAt.Add(2 * time.Minute), deadline: realReset(s), estimate: s.view(now, 2*time.Minute)}}
 	if end := o.estimate.Exhaustion; end != nil && earlier(*end, o.deadline) {
@@ -75,7 +75,7 @@ func project(id string, s accountState, now time.Time, typical float64, reserved
 		}
 		cost := s.learning.points(i, typical)
 		o.windows[i] = scenarioWindow{
-			room: max(0, left-cost*float64(reserved)-rate*now.Sub(q.ReadAt).Hours()),
+			room: max(0, left-capacityLoad(s, reserved, completed, active, i, typical, now)-rate*now.Sub(q.ReadAt).Hours()),
 			cost: cost, perSlot: rate * slotDuration.Hours(),
 			reset: int(math.Ceil(float64(time.Unix(w.End, 0).Sub(now)) / float64(slotDuration))),
 		}
@@ -214,10 +214,15 @@ func optimize(pool []option, demand float64, now time.Time) {
 
 func (e *engine) replan() {
 	e.mu.Lock()
+	if e.cfg.RoutingStrategy == earliestResetMode {
+		e.plans = nil
+		e.mu.Unlock()
+		return
+	}
 	now := e.now()
 	e.usage.prune(now, "", time.Time{})
 	demand, typical := e.usage.demand(now)
-	pending := e.usage.counts(now)
+	pending, completed := e.usage.counts(now)
 	pool := make([]option, 0, len(e.states))
 	hasForecast := false
 	keys := make(map[string]int)
@@ -231,7 +236,8 @@ func (e *engine) replan() {
 		if q == nil || q.confirmedFree() || s.LastError != "" || s.RoutingStatus != "" || s.learning.activity.Epoch == "" || keys[s.usageKey()] != 1 || e.resetBusy[q.warmupAccountKey] || q.availability("", now, min(e.cfg.MaxAge, 2*time.Minute)) != "ready" {
 			continue
 		}
-		o := project(id, s, now, typical, max(pending[s.usageKey()], s.learning.activity.Active))
+		active := capacityActive(s, now, e.cfg.MaxAge)
+		o := project(id, s, now, typical, max(pending[s.usageKey()], active), completed[s.usageKey()], active)
 		for _, w := range o.windows {
 			if w.perSlot > 0 {
 				hasForecast = true

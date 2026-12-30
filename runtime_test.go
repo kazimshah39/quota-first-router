@@ -44,7 +44,8 @@ func TestRuntimeProtocol(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := public.Metadata.ConfigFields
-	if len(fields) != 1 || fields[0].Name != "warmup_after_reset" || fields[0].Type != pluginapi.ConfigFieldTypeBoolean || fields[0].Default != false {
+	if len(fields) != 2 || fields[0].Name != "routing_strategy" || fields[0].Type != pluginapi.ConfigFieldTypeEnum || fields[0].Default != smartMode ||
+		strings.Join(fields[0].EnumValues, ",") != "smart,earliest_reset" || fields[1].Name != "warmup_after_reset" || fields[1].Type != pluginapi.ConfigFieldTypeBoolean || fields[1].Default != false {
 		t.Fatalf("unexpected drawer fields: %+v", fields)
 	}
 	for _, method := range []string{pluginabi.MethodPluginRegister, pluginabi.MethodPluginReconfigure} {
@@ -96,7 +97,15 @@ func TestMonitorWorkerPanicRecovery(t *testing.T) {
 	}
 	r := p.management(pluginapi.ManagementRequest{Method: "GET", Path: monitorPath})
 	var s monitorSnapshot
-	if r.StatusCode != 200 || json.Unmarshal(r.Body, &s) != nil || s.State != "failed" || !s.WorkerFailed || len(s.History.Incidents) != 1 || s.History.Incidents[0].Code != "worker_failed" || strings.Contains(string(r.Body), "private panic detail") {
+	ok := r.StatusCode == 200 && json.Unmarshal(r.Body, &s) == nil
+	// The same host panics the Claude worker, if it started before the stop.
+	codex := 0
+	for _, incident := range s.History.Incidents {
+		if incident.Provider == "codex" && incident.Code == "worker_failed" {
+			codex++
+		}
+	}
+	if !ok || s.State != "failed" || !s.WorkerFailed || codex != 1 || strings.Contains(string(r.Body), "private panic detail") {
 		t.Fatal("worker panic was not reported safely", string(r.Body))
 	}
 }

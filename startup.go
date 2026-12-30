@@ -140,7 +140,7 @@ func (e *engine) loadRestrictions() {
 		}
 	}
 	e.startup.saved = ""
-	e.observations.incident("", "startup", "restriction_read_failed", e.now())
+	e.observations.incident("codex", "", "startup", "restriction_read_failed", e.now())
 }
 
 // Called by the sequential quota worker after a successful roster pass and
@@ -296,5 +296,5 @@ func (e *engine) saveRestrictions() {
 	// Do not leave an obsolete restriction behind when replacement fails.
 	_ = p.root.Remove(startupFile)
 	e.startup.saved = ""
-	e.observations.incident("", "startup", "restriction_write_failed", now)
+	e.observations.incident("codex", "", "startup", "restriction_write_failed", now)
 }

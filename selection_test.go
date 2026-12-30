@@ -102,7 +102,8 @@ func TestContestedLimits(t *testing.T) {
 			e.plans["first"] = p
 		}},
 		{"prior choice", "outside", "outside", func(e *engine, r *pluginapi.SchedulerPickRequest) {
-			e.routes.last = map[string]lastRoute{routeModel(r.Model): {key: e.states["first"].usageKey(), until: testNow.Add(time.Minute)}}
+			key, _ := affinityDigest(routeModel(r.Model), *r)
+			e.affinity.put(key, e.states["first"].usageKey(), testNow)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -166,7 +167,7 @@ func TestHorizonAndCompetingWindows(t *testing.T) {
 	for i, rate := range []float64{186, 32} {
 		s.learning.windows[i] = consumption{samples: 6, drops: 6, points: 10, lastDrop: testNow, fast: rate, medium: rate, slow: rate}
 	}
-	o := project("first", s, testNow, 0, 0)
+	o := project("first", s, testNow, 0, 0, 0, 0)
 	if o.estimate.Window != "weekly" || o.estimate.Exhaustion.Sub(testNow) != 105*time.Minute || o.deadline.Sub(testNow) != 5*time.Minute || planningSlots([]option{o}, testNow) != 24 {
 		t.Fatalf("lost weekly signal: %+v", o)
 	}

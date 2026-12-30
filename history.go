@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ const historyPath = "/v0/management/plugins/" + pluginID + "/history"
 // request headers, credentials, failure bodies and provider payloads stay out.
 type routeEvent struct {
 	Sequence            uint64             `json:"sequence"`
+	Provider            string             `json:"provider,omitempty"` // empty on older stored events: Codex
 	At                  time.Time          `json:"at"`
 	Kind                string             `json:"kind"`
 	Model               string             `json:"model,omitempty"`
@@ -134,14 +136,20 @@ func routeModel(model string) string {
 	return model
 }
 
+// Every suffix is from a fixed vocabulary, so a caller's alias cannot pass.
+var publicModel = regexp.MustCompile(`^(` +
+	`gpt-[0-9]{1,2}(\.[0-9]{1,2})?o?(-(codex|mini|nano|max|pro|spark|sol|terra|luna|astra|chat|thinking|instant))*|` +
+	`o[134](-(mini|pro))?|codex-auto-review|` +
+	`claude-(opus|sonnet|haiku|fable)-[0-9]{1,2}(-[0-9]{1,2})?(-[0-9]{8})?(-latest|-thinking)?|` +
+	`claude-[0-9](-[0-9])?-(opus|sonnet|haiku)(-[0-9]{8}|-latest)?` +
+	`)$`)
+
 func historyModel(model string) string {
-	// Only explicit public model names may reach disk, never caller aliases.
-	switch model {
-	case "gpt-5", "gpt-5-codex", "gpt-5-codex-mini", "gpt-5.1", "gpt-5.1-codex", "gpt-5.1-codex-mini", "gpt-5.1-codex-max", "gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "o1", "o3", "o3-mini", "o4-mini":
+	// Only public model names may reach disk, never caller aliases.
+	if len(model) <= 64 && publicModel.MatchString(model) {
 		return model
-	default:
-		return "other"
 	}
+	return "other"
 }
 
 func accountRef(id string, s accountState) string {
@@ -212,12 +220,7 @@ func (e *engine) recordPick(req pluginapi.SchedulerPickRequest, d decision, now 
 			if e.routes.last == nil || len(e.routes.last) >= 256 && last.ref == "" {
 				e.routes.last = make(map[string]lastRoute)
 			}
-			next := lastRoute{id: d.AuthID, ref: x.Account}
-			if c.Basis != "manual" && c.Basis != "pin" && s.RoutingStatus == "" && s.LastError == "" {
-				next.key = s.usageKey()
-				next.until = now.Add(2 * time.Minute)
-			}
-			e.routes.last[model] = next
+			e.routes.last[model] = lastRoute{id: d.AuthID, ref: x.Account}
 		}
 	}
 	e.archive.add(x)
@@ -345,6 +348,7 @@ func (p *pluginRuntime) historyManagement(req pluginapi.ManagementRequest, heade
 		page.Accounts[accountRef(id, s)] = safeLabel(id)
 	}
 	e.mu.RUnlock()
+	e.claude.accountNames(page.Accounts)
 	raw, err := json.Marshal(page)
 	if err != nil || len(raw) > 8<<20 {
 		return reply(503, []byte(`{"error":"history_unavailable"}`))

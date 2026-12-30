@@ -28,8 +28,14 @@
   disabled:'Account disabled', free_plan_excluded:'Free plan excluded', identity_changed:'Credential changed; waiting for quota',
   reset_pending_refresh:'Reset passed; waiting for fresh quota', quota_unknown_delegate:'Quota unknown; delegated to CPA',
   no_usable_quota:'No observed usable quota', no_known_usable_quota:'No known usable quota',
-  provider_not_exclusively_supported:'Not exclusively Codex; delegated to CPA',
+  provider_not_exclusively_supported:'Not only Codex or only Claude; delegated to CPA',
+  claude_weekly_reset:'Weekly quota resets first', claude_only:'Only usable account',
+  claude_all_exhausted:'All Claude accounts look used up; CPA decided', caller_pin:'Pinned by the caller',
  };
+ const providerNames = {claude:'Claude', codex:'Codex'};
+ const providers = Object.keys(providerNames);
+ // Stored history events without a provider are Codex.
+ const providerOf = item => item?.decision?.reason === 'provider_not_exclusively_supported' ? null : !item?.provider || item.provider === 'codex' ? 'codex' : item.provider === 'claude' ? 'claude' : null;
  const reason = code => reasons[code] || (code ? 'Reason unknown' : 'Not offered / eligibility unknown');
  function node(tag, text, cls) {const n = document.createElement(tag);if(text!==undefined)n.textContent=String(text);if(cls)n.className=cls;return n;}
  function empty(el,text){el.replaceChildren(node('p',text,'muted'));}
@@ -87,7 +93,7 @@
   clearTimeout(timer);
   for (const id of ['private','toolbar','signout','health','routing-mode','model-filter','activity-more']) $(id).hidden = true;
   quotaFilter = 'all';
-  for (const id of ['accounts','activity','health','routing-mode','coverage','history-note','next-attempt','activity-count','filter-status']) $(id).replaceChildren();
+  for (const id of ['accounts','activity','health','routing-mode','coverage','history-note','next-attempt','activity-count','activity-picks','filter-status']) $(id).replaceChildren();
   updateFilterCounts({all:0, available:0, exhausted:0, 'five-exhausted':0, 'weekly-exhausted':0, free:0, attention:0});
   $('routing-activity').open = false;
   $('model').replaceChildren(node('option','Latest model'));
@@ -290,18 +296,19 @@
   return reading;
  }
  const displayEmail = email => email.replace(/@googlemail\.com$/i, '@gmail.com');
- const planNames = new Map([['free','Free'],['go','Go'],['plus','Plus'],['pro','Pro'],['team','Team'],['business','Business'],['enterprise','Enterprise'],['edu','Edu']]);
+ const planNames = new Map([['free','Free'],['go','Go'],['plus','Plus'],['pro','Pro'],['max','Max'],['team','Team'],['business','Business'],['enterprise','Enterprise'],['edu','Edu']]);
  function accountTitle(a) {
   if (a.email) return displayEmail(a.email);
   // Older snapshots may only have the file name, including Codex's plan suffix.
   const id = a.id;
   const stem = id.replace(/\.json$/i, '');
-  const prefix = /^codex-(?:(?:9router-)?[0-9a-f]{8}-)?/i;
-  const candidate = prefix.test(stem) ? stem.replace(prefix, '').replace(/-(?:free|plus|pro|team|business|enterprise|edu)$/i, '') : stem;
+  const codex = /^codex-(?:(?:9router-)?[0-9a-f]{8}-)?/i;
+  const candidate = codex.test(stem) ? stem.replace(codex, '').replace(/-(?:free|plus|pro|team|business|enterprise|edu)$/i, '') : stem.replace(/^claude-/i, '');
   return /^[\w.!#$%&'*+\/=?^_`{|}~-]+@(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z0-9]+$/i.test(candidate) ? displayEmail(candidate) : id;
  }
- const modelKey = model => (model || '').trim().toLowerCase().replace(/^codex\//, '');
+ const modelKey = model => (model || '').trim().toLowerCase().replace(/^(?:codex|claude)\//, '');
  function quotaAvailability(a, model, now) {
+  if (a.last_error) return 'stale';
   if (a.availability === 'exhausted' || a.availability === 'stale') return a.availability;
   const windows = a.quota?.model_windows?.[modelKey(model)] || [];
   const elapsed = w => w.resets_at && Date.parse(w.resets_at) <= now;
@@ -351,17 +358,19 @@
   message.textContent = text;
  }
  function renderPriority() {
-  const preference = data?.manual_priority;
-  const index = preference?.auth_index;
-  const account = index && data.accounts.find(a => a.auth_index === index);
-  $('priority-notice').hidden = !index;
-  $('priority-name').textContent = index ? (account ? accountTitle(account) : 'Account not listed') : '';
-  const detail = $('priority-detail');
-  detail.textContent = '';
-  if (!index) return;
-  const end = preference.until ? 'Until 5h quota ends at ' + stamp(preference.until) : 'Waiting for timer to start · Until 5h quota ends';
-  detail.textContent = 'Router-wide · ' + (preference.paused ? 'Temporarily falling back · ' : '') + end;
-  $('priority-clear').setAttribute('aria-disabled', String(Boolean(priorityState)));
+  for (const provider of providers) {
+   const preference = data?.manual_priority?.[provider];
+   const index = preference?.auth_index;
+   const account = index && data.accounts.find(a => a.auth_index === index && providerOf(a) === provider);
+   $('priority-notice-' + provider).hidden = !index;
+   $('priority-name-' + provider).textContent = index ? (account ? accountTitle(account) : 'Account not listed') : '';
+   const detail = $('priority-detail-' + provider);
+   detail.textContent = '';
+   if (!index) continue;
+   const end = preference.until ? 'Until 5h quota ends at ' + stamp(preference.until) : 'Waiting for timer to start · Until 5h quota ends';
+   detail.textContent = 'Router-wide · ' + (preference.paused ? 'Temporarily falling back · ' : '') + end;
+   $('priority-clear-' + provider).setAttribute('aria-disabled', String(Boolean(priorityState)));
+  }
  }
  const priorityErrors = new Map([
   ['stale_priority', 'Manual priority changed. Check the latest choice before trying again.'],
@@ -369,9 +378,9 @@
   ['priority_unavailable', 'Manual priority is unavailable. Check the router’s private state directory.'],
   ['invalid_request', 'Could not change manual priority. Refresh and try again.'],
  ]);
- async function changePriority(preference, account) {
-  if (!key || !preference || preference !== data?.manual_priority || priorityState || (!account && !preference.auth_index)) return;
-  const body = {action: account ? 'set' : 'clear', revision: preference.revision};
+ async function changePriority(provider, preference, account) {
+  if (!key || !preference || preference !== data?.manual_priority?.[provider] || priorityState || (!account && !preference.auth_index)) return;
+  const body = {provider, action: account ? 'set' : 'clear', revision: preference.revision};
   if (account) {
    body.auth_index = account.auth_index;
    body.priority_key = account.priority_key;
@@ -382,9 +391,10 @@
   controller?.abort(); controller = null;
   priorityState = 'saving';
   $('refresh').disabled = true;
-  $('priority-clear').setAttribute('aria-disabled', 'true');
+  for (const p of providers) $('priority-clear-' + p).setAttribute('aria-disabled', 'true');
   for (const pin of $('accounts').querySelectorAll('.priority-pin')) pin.setAttribute('aria-disabled', 'true');
-  showPriorityMessage(account ? 'Setting manual priority…' : 'Resuming automatic routing…');
+  const name = providerNames[provider];
+  showPriorityMessage(account ? `Setting ${name} manual priority…` : `Resuming automatic ${name} routing…`);
   let result, saved = false;
   try {
    const response = await fetch(priorityEndpoint, {method:'POST', headers:actionHeaders('POST'), body:JSON.stringify(body),
@@ -400,17 +410,18 @@
   if (epoch !== generation) return;
   priorityState = 'refreshing';
   $('refresh').disabled = false;
-  const success = account ? 'Manual priority saved.' : 'Automatic routing resumed.';
+  const success = account ? `${name} manual priority saved.` : `Automatic ${name} routing resumed.`;
   showPriorityMessage(saved ? success : priorityErrors.get(result?.code) || 'Could not confirm the change. Check the latest priority before trying again.', !saved);
   load();
  }
  function priorityPin(a, chosen) {
-  const preference = data.manual_priority;
+  const provider = providerOf(a);
+  const preference = data.manual_priority?.[provider];
   if (!preference || !a.auth_index || (!chosen && !a.priority_key)) return null;
   const pin = node('button', undefined, 'priority-pin');
   pin.type = 'button';
   pin.dataset.priorityId = a.id;
-  pin.setAttribute('aria-label', 'Manual priority for ' + accountTitle(a) + ' router-wide until 5h quota ends');
+  pin.setAttribute('aria-label', 'Manual priority for ' + providerNames[provider] + ' account ' + accountTitle(a) + ' router-wide until 5h quota ends');
   pin.setAttribute('aria-pressed', String(chosen));
   pin.setAttribute('aria-disabled', String(Boolean(priorityState)));
   pin.title = chosen ? 'Resume automatic routing' : 'Give manual priority router-wide until 5h quota ends';
@@ -423,7 +434,7 @@
   pin.addEventListener('click', event => {
    // A quick response can replace the button before a double-click finishes.
    if (event.detail > 1) return;
-   changePriority(preference, chosen ? null : a);
+   changePriority(provider, preference, chosen ? null : a);
   });
   return pin;
  }
@@ -510,16 +521,21 @@
   });
  }
  // Use the pick's clock, never the latest check or today's quota bars.
- function pickFacts(evidence, at) {
+ function pickFacts(evidence, at, claude, earliest) {
   const parts = pickQuota(evidence);
-  for (const [label, value] of [['Reset', evidence.reset_at], ['Est. empty', evidence.exhaustion_at]]) {
+  if (claude) {
+   // Claude is ordered by its weekly reset and has no estimates.
+   if (timestamp(evidence.reset_at) > at) parts.push('Weekly reset in ' + countdown(evidence.reset_at, at));
+   return parts.join(' · ');
+  }
+  for (const [label, value] of [['Reset', evidence.reset_at], ...(!earliest ? [['Est. empty', evidence.exhaustion_at]] : [])]) {
    const minutes = (timestamp(value) - at) / 60000;
    if (minutes > 0) parts.push(`${label} in ${minutes < 1 ? '<1' : Math.round(minutes)} min`);
   }
-  if (['5h','weekly'].includes(evidence.window) && Number.isFinite(evidence.rate) && evidence.rate > 0) {
+  if (!earliest && ['5h','weekly'].includes(evidence.window) && Number.isFinite(evidence.rate) && evidence.rate > 0) {
    parts.push((evidence.window === '5h' ? '5h' : 'Weekly') + ': ' + rateFormat.format(evidence.rate) + ' pts/hour');
    if (['medium','high'].includes(evidence.confidence)) parts.push(evidence.confidence + ' confidence');
-  } else if (!(timestamp(evidence.exhaustion_at) > at)) parts.push('No reliable estimate');
+  } else if (!earliest && !(timestamp(evidence.exhaustion_at) > at)) parts.push('No reliable estimate');
   if (evidence.tight === true) parts.push('Little room after pending work');
   return parts.join(' · ');
  }
@@ -530,33 +546,40 @@
   ['overload',reasons.smart_overload], ['recovery',reasons.smart_recovery],
  ]);
  function pickComparison(record, labelFor) {
+  if (!providerOf(record)) return null;
   const {auth_id, comparison, reason:code} = record.decision;
   if (!auth_id || !comparison?.selected) return null;
   const {selected, alternative, basis, horizon_minutes} = comparison;
   const at = timestamp(record.at);
-  const why = basis === 'deadline'
+  const claude = providerOf(record) === 'claude';
+  const earliest = data.routing_mode === 'earliest_reset';
+  const why = claude ? reason(code) : basis === 'deadline'
    ? (code === 'smart_forecast' ? 'Estimated to run out sooner' : 'Nearest known reset')
    : pickReasons.get(basis) || reason(code);
-  const horizon = Number.isInteger(horizon_minutes) && horizon_minutes >= 60 && horizon_minutes <= 120
+  const horizon = !earliest && Number.isInteger(horizon_minutes) && horizon_minutes >= 60 && horizon_minutes <= 120
    ? ` · ${horizon_minutes} min simulation` : '';
-  const lines = [['Selected', pickFacts(selected, at)]];
+  const lines = [['Selected', pickFacts(selected, at, claude, earliest)]];
   if (alternative) {
    const name = alternative.auth_id && labelFor(alternative.auth_id);
-   lines.push(['Alternative', [name, pickFacts(alternative, at)].filter(Boolean).join(' · ')]);
+   lines.push(['Alternative', [name, pickFacts(alternative, at, claude, earliest)].filter(Boolean).join(' · ')]);
   }
-  return {heading:'At pick · ' + why + horizon, lines};
+  const switchCause = !claude && record.switch_cause === 'capacity' ? 'Switched: more room for pending work' : '';
+  return {heading:'At pick · ' + why + horizon, lines, switchCause};
  }
  function renderComparison(comparison) {
   const block = node('div', undefined, 'pick-comparison');
+  if (comparison.switchCause) block.append(node('p', comparison.switchCause, 'pick-heading'));
   block.append(node('p', comparison.heading, 'pick-heading'));
   const list = node('dl');
   for (const [label, facts] of comparison.lines) list.append(node('dt', label), node('dd', facts));
   block.append(list);
   return block;
  }
- function renderAccount(a, record, now, comparison) {
+ function renderAccount(a, record, now) {
   const account = node('article', undefined, 'account');
   account.dataset.accountId = a.id;
+  const provider = providerOf(a), claude = provider === 'claude';
+  account.dataset.provider = provider;
   const identity = node('header', undefined, 'account-head');
   const title = node('h3', accountTitle(a));
   account.setAttribute('aria-label', title.textContent);
@@ -567,12 +590,14 @@
   if (plan) meta.push(plan);
   if (!exhausted && availability !== 'ready' && availability !== 'unknown') meta.push(reason(availability));
   identity.append(title);
-  const chosen = Boolean(a.auth_index && data.manual_priority?.auth_index === a.auth_index);
+  const chosen = Boolean(a.auth_index && data.manual_priority?.[provider]?.auth_index === a.auth_index);
   const tags = node('div', undefined, 'account-tags');
   if (meta.length) tags.append(node('p', meta.join(' · '), 'account-meta'));
   if (record?.decision?.auth_id === a.id && a.free_plan_excluded !== true) {
    account.dataset.selected = 'true';
    tags.append(node('span', 'Selected', 'badge'));
+   const switchedForRoom = provider === 'codex' && record.switch_cause === 'capacity';
+   tags.append(node('p', switchedForRoom ? 'Switched: more room for pending work' : reason(record.decision.reason), 'account-meta'));
   }
   if (exhausted) {
    account.dataset.exhausted = 'true';
@@ -588,16 +613,13 @@
   const monthly = a.quota?.five_hour_absent;
   const blocking = w => !stale && w.utilization >= 100 && (!w.resets_at || Date.parse(w.resets_at) > now);
   const longBlocked = Boolean(a.quota?.seven_day && blocking(a.quota.seven_day));
-  if (!monthly) account.append(quotaReading(a.quota?.five_hour, now, '5 hours', stale, a.five_hour_idle === true, longBlocked ? 'weekly' : ''));
+  if (!monthly) account.append(quotaReading(a.quota?.five_hour, now, '5 hours', stale, a.five_hour_idle === true, longBlocked && !claude ? 'weekly' : ''));
   else account.dataset.monthly = 'true';
   account.append(quotaReading(a.quota?.seven_day, now, monthly ? 'Monthly allowance' : 'Weekly', stale));
-  const resets = resetBadge(a, stale || a.reset_checking);
+  const resets = claude ? null : resetBadge(a, stale || a.reset_checking);
   if (resets) account.append(resets);
   const pin = priorityPin(a, chosen);
   if (pin) account.append(pin);
-  const forecast = a.free_plan_excluded ? '' : forecastSummary(a.smart, now);
-  if (forecast) account.append(node('p', forecast, 'forecast'));
-  if (account.dataset.selected && comparison) account.append(renderComparison(comparison));
   const model = modelKey(record?.model);
   if (model && (a.quota?.model_windows?.[model] || []).some(blocking)) account.append(node('p', record.model + ' quota limit reached', 'account-notice warning'));
   if (a.reset_checking) account.append(node('p', resetMessages.reset, 'account-notice'));
@@ -605,6 +627,8 @@
   if (longBlocked) {
    account.append(node('p', (monthly ? 'Monthly' : 'Weekly') + ' quota exhausted · waiting for ' + (monthly ? 'monthly' : 'weekly') + ' reset and a fresh quota check', 'account-notice warning'));
   }
+  // Recovery, warmup and reset credits are Codex-only.
+  if (claude) return account;
   // Free accounts are still polled, but neither routing nor warmup uses them.
   // Only an account problem is worth showing on their rows.
   if (a.free_plan_excluded === true && !needsAttention(a)) return account;
@@ -643,7 +667,7 @@
   if (!data) return;
   const focusedPin = document.activeElement?.dataset?.priorityId;
   const focusedReset = document.activeElement?.dataset?.resetIndex;
-  const focusedClear = document.activeElement === $('priority-clear');
+  const focusedClear = providers.find(p => document.activeElement === $('priority-clear-' + p));
   renderPriority();
   const now = Date.parse(data.server_time), h = data.history;
   const availableModels = [...new Set(h.decisions.map(r => r.model).filter(Boolean))];
@@ -658,10 +682,15 @@
    select.append(option);
   }
   select.value = selectedModel;
-  const record = h.decisions.find(r => !selectedModel || r.model === selectedModel);
-  const comparison = record && pickComparison(record, id => accountTitle(data.accounts.find(a => a.id === id) || {id}));
+  // A chosen model only changes its own provider's pick; the other group keeps its latest.
+  const records = {};
+  for (const p of providers) {
+   const own = h.decisions.filter(r => providerOf(r) === p);
+   records[p] = own.find(r => r.model === selectedModel) || own[0];
+  }
+  const truncated = providers.reduce((sum, p) => sum + (records[p]?.truncated || 0), 0);
   const mode = $('routing-mode');
-  mode.textContent = data.routing_mode === 'smart' ? 'Smart Routing' : '';
+  mode.textContent = ({smart:'Smart Routing', earliest_reset:'Earliest Reset'})[data.routing_mode] || '';
   mode.hidden = !mode.textContent;
   const health = $('health');
   health.textContent = data.list_error ? 'Account list unavailable' : ({
@@ -671,15 +700,18 @@
   if (data.warmup_error) health.textContent = [health.textContent, 'Warmup paused'].filter(Boolean).join(' · ');
   health.className = data.state === 'failed' ? 'bad' : data.state === 'healthy' && !data.warmup_error ? 'good' : 'warning';
   health.hidden = !health.textContent;
-  $('coverage').hidden = !(data.accounts_truncated || record?.truncated);
-  $('coverage').textContent = `${data.accounts_truncated||0} accounts and ${record?.truncated||0} candidate details omitted by safety limits.`;
+  $('coverage').hidden = !(data.accounts_truncated || truncated);
+  $('coverage').textContent = `${data.accounts_truncated||0} accounts and ${truncated} candidate details omitted by safety limits.`;
   const search = $('search').value.trim().toLowerCase();
   const counts = {all:0, available:0, exhausted:0, 'five-exhausted':0, 'weekly-exhausted':0, free:0, attention:0};
   const list = $('accounts');
   $('long-window').textContent = data.accounts.some(a => a.quota?.five_hour_absent) ? 'Week / month' : 'Weekly left';
-  const rows = [];
+  $('credits-head').textContent = data.accounts.some(a => providerOf(a) === 'codex') ? 'Credits' : '';
+  const rows = {claude:[], codex:[]};
   for (const a of orderedAccounts(data.accounts)) {
    if (!a.id.toLowerCase().includes(search) && !a.email?.toLowerCase().includes(search) && !accountTitle(a).toLowerCase().includes(search)) continue;
+   const provider = providerOf(a), record = records[provider];
+   if (!provider) continue;
    const group = quotaGroup(a, record?.model, now);
    counts.all++;
    if (group) counts[group]++;
@@ -687,22 +719,30 @@
    for (const window of windows) counts[window]++;
    const attention = needsAttention(a);
    if (attention) counts.attention++;
-   if (quotaFilter === 'all' || quotaFilter === group || windows.includes(quotaFilter) || quotaFilter === 'attention' && attention) rows.push(renderAccount(a, record, now, comparison));
+   if (quotaFilter === 'all' || quotaFilter === group || windows.includes(quotaFilter) || quotaFilter === 'attention' && attention) rows[provider]?.push(renderAccount(a, record, now));
   }
-  const shown = rows.length;
+  const shown = rows.claude.length + rows.codex.length;
   updateFilterCounts(counts);
   const filterStatus = shown + (shown === 1 ? ' account shown' : ' accounts shown');
   if ($('filter-status').textContent !== filterStatus) $('filter-status').textContent = filterStatus;
-  list.replaceChildren(...rows);
+  list.replaceChildren(...providers.filter(p => rows[p].length).map(p => {
+   const section = node('section', undefined, 'account-group');
+   section.dataset.provider = p;
+   const heading = node('h2', providerNames[p], 'group-head');
+   heading.id = 'group-' + p;
+   section.setAttribute('aria-labelledby', heading.id);
+   section.append(heading, ...rows[p]);
+   return section;
+  }));
   if (focusedPin) {
    const pin = [...list.querySelectorAll('.priority-pin')].find(button => button.dataset.priorityId === focusedPin);
    (pin || $('filter-' + quotaFilter)).focus({preventScroll:true});
   } else if (focusedReset) {
    const reset = [...list.querySelectorAll('.reset-badge')].find(button => button.dataset.resetIndex === focusedReset);
    (reset || $('filter-' + quotaFilter)).focus({preventScroll:true});
-  } else if (focusedClear && $('priority-notice').hidden) $('filter-' + quotaFilter).focus();
+  } else if (focusedClear && $('priority-notice-' + focusedClear).hidden) $('filter-' + quotaFilter).focus();
   if (!shown) empty(list, search ? 'No accounts match this search and filter.' : {
-   all:'No Codex accounts discovered.', available:'No accounts with usable quota.',
+   all:'No accounts discovered.', available:'No accounts with usable quota.',
    exhausted:'No accounts with confirmed quota exhaustion.', 'five-exhausted':'No accounts with confirmed 5h exhaustion.',
    'weekly-exhausted':'No accounts with confirmed weekly exhaustion.', free:'No confirmed Free accounts.',
    attention:'No accounts need attention.',
@@ -712,15 +752,42 @@
  function renderActivity() {
   if (!data) return;
   const h = data.history;
+  const summaries = providers.map(provider => {
+   const picks = h.decisions.filter(r => r.provider === provider && r.model && r.decision?.auth_id);
+   let same = 0, changed = 0, previous = null;
+   const byModel = new Map();
+   for (const record of [...picks].reverse()) {
+    const account = record.decision.auth_id, model = record.model;
+    if (model && byModel.has(model) && byModel.get(model) !== account) same++;
+    if (model) byModel.set(model, account);
+    if (previous?.model && model && previous.model !== model && previous.account !== account) changed++;
+    previous = {model, account};
+   }
+   return node('p', `${providerNames[provider]} · ${picks.length} ${picks.length === 1 ? 'pick' : 'picks'} · ${same} same-model ${same === 1 ? 'switch' : 'switches'} · ${changed} account and model ${changed === 1 ? 'change' : 'changes'}`);
+  });
+  const now = timestamp(data.server_time) || Date.now();
+  const estimates = (data.routing_mode === 'earliest_reset' ? [] : data.accounts).filter(a => providerOf(a) === 'codex' && !a.free_plan_excluded).flatMap(a => {
+   const summary = forecastSummary(a.smart, now);
+   return summary ? [node('p', `Estimate · ${accountTitle(a)} · ${summary}`, 'forecast')] : [];
+  });
+  const previous = $('activity-picks').querySelector('details');
+  const restoreFocus = previous && previous.querySelector('summary') === document.activeElement;
+  const estimateDetails = node('details');
+  estimateDetails.open = previous?.open || false;
+  const toggle = node('summary', 'Codex estimates');
+  estimateDetails.append(toggle, ...estimates);
+  $('activity-picks').replaceChildren(node('strong', 'Recent picks · latest 200 decisions'), ...summaries, ...(estimates.length ? [estimateDetails] : []));
+  if (restoreFocus) (estimates.length ? toggle : $('routing-activity').querySelector('summary')).focus({preventScroll:true});
   const accounts = new Map(data.accounts.map(a => [a.id, a]));
   const labelFor = id => id ? accountTitle(accounts.get(id) || {id}) : '';
   const events = h.decisions.filter(r => !selectedModel || r.model === selectedModel).map(r => {
    const comparison = pickComparison(r, labelFor);
    const accountId = r.decision.auth_id;
+   const provider = providerNames[providerOf(r)] || 'Mixed or unsupported providers';
    return {
     kind: accountId ? 'selected' : 'delegated',
     title: accountId ? `Selected ${labelFor(accountId)}` : r.decision.reason === 'no_usable_quota' ? 'No pick' : 'CPA decided',
-    detail: comparison ? r.model : [r.model, reason(r.decision.reason)].filter(Boolean).join(' · '),
+    detail: [provider, r.model, comparison ? '' : reason(r.decision.reason)].filter(Boolean).join(' · '),
     comparison, alternativeId: r.decision.comparison?.alternative?.auth_id,
     time: r.at, sequence: r.sequence, accountId, count: 1,
    };
@@ -732,7 +799,7 @@
    events.push({
     kind: recovered ? 'recovered' : 'issue',
     title: `${subject} ${recovered ? 'recovered' : 'failed'}`,
-    detail: [name, i.count > 1 ? `×${i.count}` : '', recovered ? '' : i.code].filter(Boolean).join(' · '),
+    detail: [providerNames[providerOf(i)] || 'Mixed or unsupported providers', name, i.count > 1 ? `×${i.count}` : '', recovered ? '' : i.code].filter(Boolean).join(' · '),
     time: i.last_at || i.at, sequence: i.sequence,
    });
   }
@@ -790,7 +857,7 @@
  const historyReason = (code, fallback) => code === 'deadline' ? 'Earlier reset or estimated limit' :
   pickReasons.get(code) || (Object.hasOwn(reasons, code) ? reasons[code] : fallback);
  function historyRow(e, labelFor) {
-  const account = labelFor(e.account), details = [];
+  const account = labelFor(e.account), details = [providerNames[providerOf(e)] || 'Mixed or unsupported providers'];
   if (e.model) details.push(e.model);
   let title;
   switch (e.kind) {
@@ -847,7 +914,7 @@
    heading.append(time);
   }
   row.append(heading);
-  if (details.length) row.append(node('p', details.join(' · '), 'muted'));
+  row.append(node('p', details.join(' · '), 'muted'));
   if (e.kind === 'pick' || e.kind === 'no_pick') {
    const evidence = Array.isArray(e.candidates) ? e.candidates.filter(c => c && typeof c.account === 'string' && c.account)
     .map(c => `${labelFor(c.account)}: ${candidateReasons.get(c.reason) || 'Reason unknown'}`) : [];
@@ -969,7 +1036,7 @@
   $('help-content').scrollTop = 0;
  });
  help.addEventListener('close',()=>$('open-help').focus());
- $('priority-clear').addEventListener('click', () => changePriority(data?.manual_priority));
+ for (const p of providers) $('priority-clear-' + p).addEventListener('click', () => changePriority(p, data?.manual_priority?.[p]));
  $('reset-confirm').addEventListener('click', confirmReset);
  $('reset-close').addEventListener('click', () => { if (!resetAction?.pending) resetDialog.close(); });
  resetDialog.addEventListener('cancel', event => { if (resetAction?.pending) event.preventDefault(); });

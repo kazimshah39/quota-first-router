@@ -19,7 +19,9 @@ A reload can reuse short-lived **negative** evidence from `startup-restrictions.
 
 ## Smart Routing
 
-Apply the [activity patch](../host/README.md) and configure the loopback connection described below. Warmup can stay off. Enable CPA usage statistics for execution totals and demand estimates. The removed routing mode and weekly preference keys no longer affect selection. **Manual priority** remains available. No extra quota requests or model calls are required.
+Set `routing_strategy` in CPA plugin configuration to `smart` (default) or `earliest_reset`. Earliest Reset orders Codex accounts by the nearest confirmed active five-hour or weekly reset, without forecasts; idle five-hour timers do not count. Pins, manual priority, capacity, recovery and close-call affinity still apply. Claude routing is unchanged. The monitor shows the active strategy but has no strategy setting.
+
+Apply the [activity patch](../host/README.md) and configure the loopback connection described below. Warmup can stay off. Enable CPA usage statistics for execution totals and demand estimates. The obsolete routing mode and weekly preference keys no longer affect selection. **Manual priority** remains available. No extra quota requests or model calls are required.
 
 - The quota worker checks a host epoch, per-member admission sequence and activity count. Unknown identity, missing coverage, an error or a changed window means no new rate evidence. It waits three minutes after local activity or startup. Polls must be 20 seconds to three minutes apart and no farther apart than max age. Use one minute. A quota drop can also be a delayed provider update; it never identifies another user.
 - Separate five-hour and weekly estimates use 5/15/60-minute exponential smoothing. Two drops totaling at least three percentage points are required. Confidence fades after five minutes without a drop and the signal expires after 15. Hourly numeric summaries (up to 1,000 hashed members) persist in private `smart-profiles.json` when the state lock is held. Three days of observations can adjust a rate slightly, never create one. The live 200-decision view, reservations and current usage counters restart on reload. The separate routing journal below is diagnostic only.
@@ -91,6 +93,17 @@ Use a new versioned regular file. Disabling a plugin does not unmap its library.
 - Unsupported custom base URL/proxy format: report a fixed redacted error and delegate; never silently connect around it.
 - Another higher-priority scheduler can handle a request before this plugin sees it. Plugin priority and account tier priority are separate.
 
-## Adding Claude later
+## Claude routing
 
-Implement a Claude credential/quota adapter with separate polling/auth headers and quota fixtures. Keep the Codex-only request guard until Claude-specific selection and real-host isolation tests pass. Do not combine providers' tier pools or compare unrelated model limits.
+With the plugin enabled, requests that only Claude can serve are picked by the plugin. No new settings are needed. Codex behavior is unchanged, and mixed-provider requests stay with CPA.
+
+- Each enabled Claude login is read every 5 minutes, one at a time, and 5 seconds after a known reset. Rate-limit headers on Claude replies update the reading in between. Errors back off from 5 minutes up to 1 hour and respect Retry-After. The plugin never refreshes tokens. It reads only the unified rate-limit headers.
+- Caller pins are left to CPA. Then comes manual priority, then usable accounts by earliest weekly reset. If only unknown or used-up accounts remain, CPA decides with known used-up ones excluded. If every account is used up, CPA decides with no exclusions.
+- CPA priority numbers do not order Claude logins while the plugin is enabled.
+- The Claude manual priority is saved in the private `claude-priority.json` in `warmup_state_dir`, separate from the Codex `manual-priority.json`. It is written the same private way. Use **Resume automatic** to clear it.
+- Claude has no warmup, forecasts or reset credits.
+- For example, A’s week resets tomorrow and B’s in five days: A is used first.
+
+### Preview rollback
+
+Use the previous verified library and change only the router version pin. Check the loaded version, account readings and unrelated settings. Preserve both providers’ private state. Rolling back to another Claude-capable preview does not disable Claude routing.

@@ -12,6 +12,14 @@ type resetDemand struct {
 	Partial    bool `json:"partial"`
 }
 
+// Events stored before providers were recorded are Codex.
+func eventProvider(x *routeEvent) string {
+	if x.Provider == "" {
+		return "codex"
+	}
+	return x.Provider
+}
+
 // The recent index is bounded by the archive capacity and retained for 20
 // minutes, including the up-to-three-minute rollover observation delay.
 func (a *routingArchive) demandForReset(x routeEvent) *resetDemand {
@@ -23,7 +31,7 @@ func (a *routingArchive) demandForReset(x routeEvent) *resetDemand {
 	start, end := x.ResetAt.Add(-15*time.Minute), *x.ResetAt
 	d.Partial = a.coverageStart.IsZero() || a.coverageStart.After(start) || a.storageError
 	for _, event := range a.recentPicks[a.recentHead:] {
-		if event.At.Before(start) || !event.At.Before(end) {
+		if event.At.Before(start) || !event.At.Before(end) || eventProvider(event) != eventProvider(&x) {
 			continue
 		}
 		d.Picks++

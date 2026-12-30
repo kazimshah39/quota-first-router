@@ -44,7 +44,7 @@ def launch(args):
     if args.warmup_probe:
         forwarded += ['--warmup-probe', args.warmup_probe, '--probe-lifecycle', args.probe_lifecycle]
     for enabled, flag in ((args.reset_credits, '--reset-credits'), (args.early_recovery, '--early-recovery'),
-                          (args.manual_priority, '--manual-priority')):
+                          (args.manual_priority, '--manual-priority'), (args.routing_strategy, '--routing-strategy')):
         if enabled:
             forwarded.append(flag)
     env = {k: v for k, v in os.environ.items() if not k.lower().endswith('_proxy')}
@@ -59,13 +59,13 @@ def launch(args):
     subprocess.run(cmd, env=env, check=True)
 
 
-def start_proxy(target):
+def start_proxy(target, authority='chatgpt.com:443'):
     class Proxy(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
 
         def do_CONNECT(self):
-            if self.path != 'chatgpt.com:443':
+            if self.path != authority:
                 self.send_error(403)
                 return
             with socket.create_connection(target, timeout=10) as upstream:

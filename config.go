@@ -20,11 +20,13 @@ var buildVersion = pluginVersion
 
 const defaultWarmupModel = "gpt-6-luna"
 const smartMode = "smart"
+const earliestResetMode = "earliest_reset"
 
 type config struct {
-	PollInterval   time.Duration `yaml:"poll_interval" json:"-"`
-	MaxAge         time.Duration `yaml:"max_age" json:"-"`
-	RequestTimeout time.Duration `yaml:"request_timeout" json:"-"`
+	RoutingStrategy string        `yaml:"routing_strategy" json:"-"`
+	PollInterval    time.Duration `yaml:"poll_interval" json:"-"`
+	MaxAge          time.Duration `yaml:"max_age" json:"-"`
+	RequestTimeout  time.Duration `yaml:"request_timeout" json:"-"`
 	// Empty follows environment transport policy; set this to CPA requests.proxy-url
 	// when the host uses a global proxy (the lifecycle API does not expose it).
 	ProxyURL        string `yaml:"proxy_url" json:"-"`
@@ -34,11 +36,18 @@ type config struct {
 	WarmupModel     string `yaml:"warmup_model" json:"-"`
 }
 
+func (c config) strategy() string {
+	if c.RoutingStrategy == earliestResetMode {
+		return earliestResetMode
+	}
+	return smartMode
+}
+
 func decodeConfig(raw []byte) (config, error) {
 	input := struct {
 		config     `yaml:",inline"`
 		LegacyMode string `yaml:"mode"`
-	}{config: config{PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel}}
+	}{config: config{PollInterval: time.Minute, MaxAge: 5 * time.Minute, RequestTimeout: 10 * time.Second, WarmupModel: defaultWarmupModel, RoutingStrategy: smartMode}}
 	if len(raw) != 0 {
 		if err := yaml.Unmarshal(raw, &input); err != nil {
 			return config{}, errors.New("invalid plugin configuration")
@@ -49,6 +58,9 @@ func decodeConfig(raw []byte) (config, error) {
 		return config{}, errors.New("legacy mode must be removed before enabling the plugin")
 	}
 	cfg := input.config
+	if cfg.RoutingStrategy != smartMode && cfg.RoutingStrategy != earliestResetMode {
+		return config{}, errors.New("routing_strategy must be smart or earliest_reset")
+	}
 	if strings.TrimSpace(cfg.WarmupModel) == "" {
 		cfg.WarmupModel = defaultWarmupModel
 	}

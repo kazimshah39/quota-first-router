@@ -15,15 +15,18 @@ const candidateLimit = 100
 
 // Observation records intentionally contain no request headers, metadata or bodies.
 type decisionRecord struct {
-	Sequence  uint64    `json:"sequence"`
-	At        time.Time `json:"at"`
-	Model     string    `json:"model"`
-	Stream    bool      `json:"stream"`
-	Mode      string    `json:"mode"`
-	Decision  decision  `json:"decision"`
-	Truncated int       `json:"truncated"`
+	Provider    string    `json:"provider,omitempty"` // empty for a mixed offer
+	Sequence    uint64    `json:"sequence"`
+	At          time.Time `json:"at"`
+	Model       string    `json:"model"`
+	Stream      bool      `json:"stream"`
+	Mode        string    `json:"mode"`
+	Decision    decision  `json:"decision"`
+	Truncated   int       `json:"truncated"`
+	SwitchCause string    `json:"switch_cause,omitempty"`
 }
 type incidentRecord struct {
+	Provider string    `json:"provider"`
 	Sequence uint64    `json:"sequence"`
 	At       time.Time `json:"at"`
 	LastAt   time.Time `json:"last_at"`
@@ -81,12 +84,18 @@ func boundedDecision(d decision) (decision, int) {
 	}
 	return out, truncated
 }
-func (o *observation) recordDecision(d decision, model string, stream bool, now time.Time) {
+func (o *observation) recordDecision(provider string, d decision, model string, stream bool, now time.Time) {
 	bounded, truncated := boundedDecision(d)
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.sequence++
-	o.decisions[o.decisionNext] = decisionRecord{o.sequence, now, safeLabel(model), stream, "active", bounded, truncated}
+	// switchBasis compares the winner with the previous eligible Codex pick,
+	// which can differ from the strongest alternative in Comparison.
+	cause := ""
+	if provider == "codex" && d.AuthID != "" && d.Comparison != nil {
+		cause = safeLabel(d.switchBasis)
+	}
+	o.decisions[o.decisionNext] = decisionRecord{Provider: provider, Sequence: o.sequence, At: now, Model: safeLabel(model), Stream: stream, Mode: "active", Decision: bounded, Truncated: truncated, SwitchCause: cause}
 	o.decisionNext = (o.decisionNext + 1) % historyCapacity
 	if o.decisionCount < historyCapacity {
 		o.decisionCount++
@@ -95,10 +104,10 @@ func (o *observation) recordDecision(d decision, model string, stream bool, now 
 	}
 	o.truncations += uint64(truncated)
 }
-func (o *observation) incident(account, kind, code string, now time.Time) {
+func (o *observation) incident(provider, account, kind, code string, now time.Time) {
 	// Only internal fixed codes may reach this method. Coalescing keys use original
 	// account identifiers to avoid conflating labels that share a truncated prefix.
-	key := fmt.Sprintf("%x", sha256.Sum256([]byte(kind+"\x00"+account)))
+	key := fmt.Sprintf("%x", sha256.Sum256([]byte(provider+"\x00"+kind+"\x00"+account)))
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if index, ok := o.active[key]; ok {
@@ -117,7 +126,7 @@ func (o *observation) incident(account, kind, code string, now time.Time) {
 			delete(o.active, k)
 		}
 	}
-	o.incidents[index] = incidentRecord{o.sequence, now, now, safeLabel(account), kind, code, 1}
+	o.incidents[index] = incidentRecord{provider, o.sequence, now, now, safeLabel(account), kind, code, 1}
 	o.active[key] = index
 	o.incidentNext = (index + 1) % historyCapacity
 	if o.incidentCount < historyCapacity {
@@ -155,6 +164,6 @@ type observationSnapshot struct {
 
 func (e *engine) markFailed() {
 	if e.failed.CompareAndSwap(false, true) {
-		e.observations.incident("", "worker", "worker_failed", e.now())
+		e.observations.incident("codex", "", "worker", "worker_failed", e.now())
 	}
 }

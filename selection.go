@@ -150,9 +150,8 @@ func (f finalists) better(a, b ranked) (bool, string) {
 		if f.allowStable && !imminent(a) && !imminent(b) && a.recovering != b.recovering {
 			return !a.recovering, "recovery"
 		}
-		// Keep a recent selection only within the first two minutes of the
-		// group. Anchoring this too avoids order-dependent pairwise ties.
-		stable := func(x ranked) bool { return f.allowStable && x.recent && x.deadline.Sub(f.first) <= 2*time.Minute }
+		// Affinity only applies inside the anchored close-deadline group.
+		stable := func(x ranked) bool { return f.allowStable && x.recent }
 		if stable(a) != stable(b) {
 			keepA := stable(a)
 			if !a.deadline.Equal(b.deadline) && keepA == a.deadline.Before(b.deadline) {

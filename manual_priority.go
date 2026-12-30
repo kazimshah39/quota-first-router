@@ -38,6 +38,7 @@ type priorityView struct {
 }
 
 type priorityAction struct {
+	Provider string `json:"provider"`
 	Action   string `json:"action"`
 	Revision string `json:"revision"`
 	Index    string `json:"auth_index"`
@@ -58,25 +59,33 @@ type manualPriority struct {
 	graceEnd time.Time
 }
 
-func (e *engine) openPriority() {
-	// openCPAConnection has validated the private directory and local key.
-	root, err := os.OpenRoot(e.cfg.WarmupDirectory)
+// lockPrivateState opens the private directory and takes an exclusive lock.
+func lockPrivateState(directory, name string) (*os.Root, *flock.Flock, bool) {
+	root, err := os.OpenRoot(directory)
 	if err != nil {
-		return
+		return nil, nil, false
 	}
-	const name = priorityFile + ".lock"
 	file, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if errors.Is(err, os.ErrExist) {
 		file, err = openWarmupRegular(root, name)
 	}
 	if err != nil {
 		root.Close()
-		return
+		return nil, nil, false
 	}
 	file.Close()
-	lock := flock.New(filepath.Join(e.cfg.WarmupDirectory, name), flock.SetFlag(os.O_RDWR), flock.SetPermissions(0600))
+	lock := flock.New(filepath.Join(directory, name), flock.SetFlag(os.O_RDWR), flock.SetPermissions(0600))
 	if ok, err := lock.TryLock(); err != nil || !ok {
 		root.Close()
+		return nil, nil, false
+	}
+	return root, lock, true
+}
+
+func (e *engine) openPriority() {
+	// openCPAConnection has validated the private directory and local key.
+	root, lock, ok := lockPrivateState(e.cfg.WarmupDirectory, priorityFile+".lock")
+	if !ok {
 		return
 	}
 	p := &e.manual
@@ -136,7 +145,7 @@ func (e *engine) savePriority(c priorityChoice, automatic bool) bool {
 		// Best effort: don't leave an obsolete preference to restore on restart.
 		_ = p.root.Remove(priorityFile)
 		c = priorityChoice{}
-		e.observations.incident("", "priority", "priority_write_failed", e.now())
+		e.observations.incident("codex", "", "priority", "priority_write_failed", e.now())
 	}
 	p.choice, p.revision = c, revision
 	p.restored, p.seen, p.graceEnd = false, false, time.Time{}
@@ -418,12 +427,16 @@ func (p *pluginRuntime) priorityManagement(req pluginapi.ManagementRequest, head
 	d := json.NewDecoder(bytes.NewReader(req.Body))
 	d.DisallowUnknownFields()
 	if contentType != "application/json" || len(req.Body) > 1024 || d.Decode(&a) != nil || d.Decode(new(any)) != io.EOF || a.Revision == "" ||
+		a.Provider != "codex" && a.Provider != claudeProvider ||
 		!(a.Action == "clear" && a.Index == "" && a.Key == "" || a.Action == "set" && a.Index != "" && a.Key != "") {
 		return respond(400, "invalid_request")
 	}
 	e := p.active.Load()
 	if e == nil {
 		return respond(503, "priority_unavailable")
+	}
+	if a.Provider == claudeProvider {
+		return respond(e.claude.changePriority(a))
 	}
 	return respond(e.changePriority(a))
 }
