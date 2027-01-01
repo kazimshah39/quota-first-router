@@ -158,7 +158,7 @@ When fresh readings show quota again, the router can check an old quota cooldown
 | Trying a normal request | That request is in progress. Check **Request Events** for the result. |
 | On hold until … | CPA reports a wait until the time shown. The time is not a guarantee of service. |
 | Checking with CPA | The hold has no current end time. |
-| Sign-in required | Reconnect the account in CPA. The warning stays until CPA reports that sign-in is no longer needed, even if the current token still lets you read quota. |
+| Sign-in required | Reconnect the account in CPA. The warning stays until CPA reports that sign-in is no longer needed, even if the current token still lets you read quota. After five consecutive Codex authorization failures (HTTP 401), if CPA also requires sign-in, the router checks that login hourly. A changed credential file or login ID triggers a new check on the next roster scan. |
 | Unavailable in CPA | Check the account in CPA for other restrictions. |
 
 For example, B has quota again at 10:00. If the next request goes to A, B waits. If B shows **On hold until 10:06**, check again then. No reset credit is needed.

@@ -22,19 +22,20 @@ type authHost interface {
 }
 
 type accountState struct {
-	learning          memberLearning
-	Index             string         `json:"auth_index"`
-	Provider          string         `json:"provider"`
-	Stamp             string         `json:"-"`
-	Email             string         `json:"-"`
-	Priority          *int           `json:"-"`
-	Snapshot          *quotaSnapshot `json:"quota,omitempty"`
-	LastError         string         `json:"last_error,omitempty"`
-	NextRefresh       time.Time      `json:"next_refresh"`
-	Failures          int            `json:"consecutive_failures"`
-	resetRefresh      uint64
-	resetConfirmation *resetConfirmation
-	earlyRefill       earlyRefillWatch
+	learning           memberLearning
+	Index              string         `json:"auth_index"`
+	Provider           string         `json:"provider"`
+	Stamp              string         `json:"-"`
+	Email              string         `json:"-"`
+	Priority           *int           `json:"-"`
+	Snapshot           *quotaSnapshot `json:"quota,omitempty"`
+	LastError          string         `json:"last_error,omitempty"`
+	NextRefresh        time.Time      `json:"next_refresh"`
+	Failures           int            `json:"consecutive_failures"`
+	unauthorizedStreak int
+	resetRefresh       uint64
+	resetConfirmation  *resetConfirmation
+	earlyRefill        earlyRefillWatch
 
 	priorityKey         string
 	routingConfirmed    bool
@@ -278,6 +279,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			state.WarmupCycle = time.Time{}
 			state.WarmupConfirmEnd, state.WarmupConfirmRead = time.Time{}, time.Time{}
 			state.Failures++
+			state.unauthorizedStreak = 0
 			state.LastError = "quota_refresh_failed"
 			for _, code := range []string{"custom_base_url_unsupported", "invalid_proxy_url", "credential_read_failed", "ineligible_credential"} {
 				if err.Error() == code {
@@ -288,6 +290,14 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			delay := time.Minute * time.Duration(1<<min(state.Failures-1, 4))
 			if errors.As(err, &qerr) {
 				state.LastError = qerr.code
+				if qerr.code == "quota_http_401" {
+					state.unauthorizedStreak = previous.unauthorizedStreak + 1
+					// Only slow a confirmed sign-in hold. Credential changes
+					// reset this state on the next roster scan.
+					if state.unauthorizedStreak >= 5 && state.RoutingStatus == "sign_in" {
+						delay = time.Hour
+					}
+				}
 				delay = max(delay, qerr.retryAfter)
 				if qerr.code == "quota_http_401" || qerr.code == "quota_http_403" {
 					e.invalidateStartupRestrictionLocked(entry.ID)
@@ -300,6 +310,7 @@ func (e *engine) refreshQuota(ctx context.Context) {
 			state.Snapshot = &snap
 			state.LastError = ""
 			state.Failures = 0
+			state.unauthorizedStreak = 0
 			state.NextRefresh = nextRefresh(snap, now, e.cfg.PollInterval)
 			if e.warmup != nil {
 				state.observeWarmupWithLedger(snap, now, e.cfg, e.warmup.ledger)

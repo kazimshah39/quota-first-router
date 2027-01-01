@@ -190,7 +190,7 @@
         <li><strong>Waiting for a normal request</strong> means CPA can try the account only if normal routing selects it. It does not jump the queue.</li>
         <li><strong>Trying a normal request</strong> means that request is in progress, not that it succeeded.</li>
         <li><strong>Checking with CPA</strong> means the hold has no current end time.</li>
-        <li><strong>Sign-in required</strong> means reconnect the account in CPA. The warning stays until CPA says sign-in is no longer needed, even if quota still updates. For <strong>Unavailable in CPA</strong>, check the account there.</li>
+        <li><strong>Sign-in required</strong> means reconnect the account in CPA. The warning stays until CPA says sign-in is no longer needed, even if quota still updates. After five consecutive Codex authorization failures (HTTP 401), if CPA also requires sign-in, the router checks that login hourly. A changed credential file or login ID triggers a new check on the next roster scan. For <strong>Unavailable in CPA</strong>, check the account there.</li>
       </ul>
       <p class="help-example"><strong>Example:</strong> B has quota again at 10:00. If the next request goes to A, B waits. If B shows <strong>On hold until 10:06</strong>, check again then. No reset credit is needed.</p>
     </section>

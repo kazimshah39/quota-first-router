@@ -88,7 +88,7 @@ Use a new versioned regular file. Disabling a plugin does not unmap its library.
 
 - Missing/stale quota: prefer known usable accounts, otherwise delegate to CPA.
 - Fresh quota exhaustion: excluded for that selection; other eligible accounts can still be used. All observed accounts exhausted: normal host no-capacity result.
-- 401/403 during quota polling: discard the snapshot. Do not refresh tokens independently or mark the account permanently disabled.
+- 401/403 during quota polling: discard the snapshot. Do not refresh tokens independently or mark the account permanently disabled. After five consecutive Codex authorization failures (HTTP 401), if CPA also requires sign-in, the router checks that login hourly. A changed credential file or login ID triggers a new check on the next roster scan.
 - Other quota errors: keep the previous success until it ages out and use bounded exponential backoff plus Retry-After.
 - Past reset: refresh, not assumed quota restoration; another exhausted window still blocks.
 - Account removed/disabled or credential identity changed: invalidate/reconcile cached state; CPA filters current request candidates immediately.

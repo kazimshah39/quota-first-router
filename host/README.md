@@ -1,5 +1,9 @@
 # Matched native development pair
 
+## 8.1.31 Claude cooldown logging (local preview only)
+
+Apply [cpa-claude-cooldown-log.patch](cpa-claude-cooldown-log.patch) after the stream outcome bridge below, on the same staged host tree. For a single eligible Claude candidate in cooldown, log the first warning per model, account and deadline and at most one per minute thereafter while the key remains cached. The per-manager cache resets at 128 keys. This affects only warning output, not selection, cooldowns or fallback. Test with `go test -race ./sdk/cliproxy/auth -run 'TestRepeatCooldownLog|TestWarnLogAuthUnavailable'`. Build as below with the `-log.1` commit suffix and a new build timestamp and output file. Activation requires a host restart, not a plugin reload.
+
 ## 8.1.31 stream outcome bridge (local preview only)
 
 [cpa-stream-outcome.patch](cpa-stream-outcome.patch) is incremental against the **complete staged working tree**, not the upstream commit, saved at `/home/k/backups/cpa-update-20261218.1S7IwOsl/host`. Its staged binary diff SHA-256 is `634fc1c536c8cfb02ec0ed164359e8509ce901194e8517855c58a1734d5c40a6`. Use an independent copy of that tree and its staged index; never alter the backup. The local scratch copy is `.local/efficiency/host`. This patch must be paired with the new Combo and router previews; it is not a release or deployment.

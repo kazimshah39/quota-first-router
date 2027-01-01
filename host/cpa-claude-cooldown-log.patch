@@ -1,0 +1,100 @@
+diff --git a/sdk/cliproxy/auth/conductor.go b/sdk/cliproxy/auth/conductor.go
+index 8eb1d96..8b845e8 100644
+--- a/sdk/cliproxy/auth/conductor.go
++++ b/sdk/cliproxy/auth/conductor.go
+@@ -257,6 +257,8 @@ type Manager struct {
+ 	hook                      *hookChain
+ 	resultPolicy              atomic.Pointer[resultPolicyHolder]
+ 	mu                        sync.RWMutex
++	cooldownLogMu             sync.Mutex
++	cooldownLogs              map[cooldownLogKey]time.Time
+ 	selectorMu                sync.Mutex
+ 	configCooldownMu          sync.Mutex
+ 	syncSchedulerMu           sync.Mutex
+diff --git a/sdk/cliproxy/auth/conductor_issue7761_test.go b/sdk/cliproxy/auth/conductor_issue7761_test.go
+index 394c772..440410e 100644
+--- a/sdk/cliproxy/auth/conductor_issue7761_test.go
++++ b/sdk/cliproxy/auth/conductor_issue7761_test.go
+@@ -80,6 +80,27 @@ func TestPickNextMixedLegacy_CanonicalSchedulingProviderAliases(t *testing.T) {
+ 	}
+ }
+ 
++func TestRepeatCooldownLog(t *testing.T) {
++	var m Manager
++	now := time.Now()
++	key := cooldownLogKey{"claude", "model", "a", now.Add(time.Hour).UnixNano()}
++	if m.repeatCooldownLog(key, now) || !m.repeatCooldownLog(key, now.Add(59*time.Second)) || m.repeatCooldownLog(key, now.Add(time.Minute)) {
++		t.Fatal("expected first warning and one reminder per minute")
++	}
++	key.until++
++	if m.repeatCooldownLog(key, now.Add(time.Minute)) {
++		t.Fatal("new deadline suppressed")
++	}
++	key.id = "b"
++	if m.repeatCooldownLog(key, now.Add(time.Minute)) {
++		t.Fatal("different account suppressed")
++	}
++	key.model = "other"
++	if m.repeatCooldownLog(key, now.Add(time.Minute)) {
++		t.Fatal("different model suppressed")
++	}
++}
++
+ func TestWarnLogAuthUnavailable_CanonicalSchedulingProviderAliases(t *testing.T) {
+ 	ctx := context.Background()
+ 	reg := registry.GetGlobalRegistry()
+diff --git a/sdk/cliproxy/auth/conductor_selection.go b/sdk/cliproxy/auth/conductor_selection.go
+index 264366d..17960ca 100644
+--- a/sdk/cliproxy/auth/conductor_selection.go
++++ b/sdk/cliproxy/auth/conductor_selection.go
+@@ -4017,6 +4017,26 @@ func (m *Manager) annotateMidStreamOverloadRetryAfterAt(ctx context.Context, pro
+ 	return err
+ }
+ 
++// Only coalesce identical single-account cooldowns. The time remaining
++// changes on every request; the absolute deadline identifies the hold.
++type cooldownLogKey struct {
++	provider, model, id string
++	until               int64
++}
++
++func (m *Manager) repeatCooldownLog(key cooldownLogKey, now time.Time) bool {
++	m.cooldownLogMu.Lock()
++	defer m.cooldownLogMu.Unlock()
++	if now.Before(m.cooldownLogs[key]) {
++		return true
++	}
++	if m.cooldownLogs == nil || len(m.cooldownLogs) >= 128 {
++		m.cooldownLogs = make(map[cooldownLogKey]time.Time)
++	}
++	m.cooldownLogs[key] = now.Add(time.Minute)
++	return false
++}
++
+ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string, model string, opts cliproxyexecutor.Options, tried map[string]struct{}, err error) {
+ 	if m == nil || err == nil || !isAuthUnavailableError(err) {
+ 		return
+@@ -4034,6 +4054,7 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
+ 	}
+ 	registryRef := registry.GetGlobalRegistry()
+ 
++	var key cooldownLogKey
+ 	coolingSummaries := make([]string, 0)
+ 	totalCandidates := 0
+ 	for _, candidate := range m.auths {
+@@ -4070,11 +4091,15 @@ func (m *Manager) warnLogAuthUnavailable(ctx context.Context, providers []string
+ 		checkModel := m.selectionModelForAuth(candidate, model)
+ 		blocked, reason, next := isAuthBlockedForModelForRequest(ctx, candidate, checkModel, now, opts.Headers)
+ 		if blocked && reason == blockReasonCooldown {
++			key = cooldownLogKey{providerKey, model, candidate.ID, next.UnixNano()}
+ 			coolingSummaries = append(coolingSummaries, authCoolingSummary(candidate, checkModel, next, now))
+ 		}
+ 	}
+ 
+ 	if len(coolingSummaries) > 0 {
++		if totalCandidates == 1 && key.provider == "claude" && m.repeatCooldownLog(key, now) {
++			return
++		}
+ 		sort.Strings(coolingSummaries)
+ 		entry := logEntryWithRequestID(ctx)
+ 		providerText := strings.Join(providers, ",")

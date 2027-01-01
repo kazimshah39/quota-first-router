@@ -274,6 +274,49 @@ func TestQuotaWorkerDeadlines(t *testing.T) {
 	})
 }
 
+func TestPersistentUnauthorizedRecovery(t *testing.T) {
+	h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex"}}, raw: json.RawMessage(`{"type":"codex","access_token":"test","account_id":"acct"}`)}
+	f := &fakeFetcher{err: &quotaError{code: "quota_http_401"}}
+	cfg, _ := decodeConfig(nil)
+	e := newEngine(h, f, cfg)
+	now := testNow
+	e.now = func() time.Time { return now }
+	check := func(minutes int) {
+		t.Helper()
+		e.refreshQuota(t.Context())
+		if got := e.states["a"].NextRefresh.Sub(now); got != time.Duration(minutes)*time.Minute {
+			t.Fatalf("retry in %v, want %dm", got, minutes)
+		}
+		now = e.states["a"].NextRefresh
+	}
+	for _, minutes := range []int{1, 2, 4, 8, 16} {
+		check(minutes)
+	}
+	s := e.states["a"]
+	s.RoutingStatus = "sign_in"
+	e.states["a"] = s
+	check(60)
+	f.err = &quotaError{code: "quota_http_403"}
+	check(16)
+	f.err = &quotaError{code: "quota_http_401"}
+	for range 4 {
+		check(16)
+	}
+	check(60)
+	now = now.Add(-59 * time.Minute)
+	calls := f.calls
+	e.refreshQuota(t.Context())
+	if f.calls != calls {
+		t.Fatal("retried unchanged login early")
+	}
+	h.entries[0].ModTime = now
+	f.err = nil
+	e.refreshQuota(t.Context())
+	if got := e.states["a"]; f.calls != calls+1 || got.Failures != 0 || got.Snapshot == nil || got.RoutingStatus != "" {
+		t.Fatal("credential replacement did not restore polling")
+	}
+}
+
 func TestRefreshLifecycle(t *testing.T) {
 	h := &fakeHost{entries: []pluginapi.HostAuthFileEntry{{ID: "a", AuthIndex: "1", Provider: "codex"}}, raw: json.RawMessage(`{"type":"codex","access_token":"secret","account_id":"acct"}`)}
 	f := &fakeFetcher{}
