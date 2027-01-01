@@ -79,6 +79,7 @@ func TestHistoryDemandBoundariesAndGaps(t *testing.T) {
 }
 
 func TestHistoryEvidenceDiskRoundTrip(t *testing.T) {
+	requirePrivateState(t)
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

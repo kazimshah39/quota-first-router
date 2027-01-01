@@ -2,7 +2,7 @@
 
 A Codex and Claude OAuth scheduler for **CLIProxyAPI**. **Smart Routing** aims to serve more of your real requests before allowances reset or get used elsewhere. It compares all eligible accounts without changing their CPA priorities, request lengths or credentials. It never calls an AI service to make a pick.
 
-**Development preview:** the published store version does not include Smart Routing. Use the [matched CPA host](host/README.md) and [private local connection](docs/operations.md#smart-routing) for activity tracking. Without that evidence, the router uses reset times and reservations, not guessed outside activity.
+**Smart Routing:** On Windows, routing and in-memory history work, but private disk state, manual priority, warmup and local management integration are unavailable. Use the [matched CPA host](host/README.md) and [private local connection](docs/operations.md#smart-routing) for activity tracking. Without that evidence, the router uses reset times and reservations, not guessed outside activity.
 
 ## Example
 
@@ -12,7 +12,7 @@ With similar expected work, B can also win if A resets in 61 minutes and B could
 
 ## Rules
 
-- Requests that only **Codex** or only **Claude** can serve are handled. Mixed-provider requests use CPA's router unchanged. Claude routing is in the development preview, not the published store version.
+- Requests that only **Codex** or only **Claude** can serve are handled. Mixed-provider requests use CPA's router unchanged.
 - **Claude** picks the usable account whose weekly quota resets first and skips used-up accounts. If every account is used up, CPA still decides. Readings come from Claude's replies and a check every 5 minutes. Claude has no estimates, reset credits or warmup, and CPA priority numbers do not order its accounts while the plugin is enabled. See [Claude routing](docs/operations.md#claude-routing). The other rules below describe Codex.
 - CPA filters model eligibility, authentication, cooldowns, disabled accounts, attempted accounts, and explicit account pinning before offering candidates.
 - Fresh exhausted five-hour, weekly/monthly, or applicable model-specific windows exclude an account. When every offered account is known to be excluded, an automatic Codex selection can stop immediately instead of repeating the same empty round.

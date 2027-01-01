@@ -205,6 +205,7 @@ func TestArchiveResetSamples(t *testing.T) {
 }
 
 func TestPrivateArchive(t *testing.T) {
+	requirePrivateState(t)
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

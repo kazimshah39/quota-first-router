@@ -677,6 +677,7 @@ func (f *claudeFixture) chosen() string {
 }
 
 func TestClaudeManualPriority(t *testing.T) {
+	requirePrivateState(t)
 	f := claudePriorityFixture(t)
 	all := claudeRequest("a", "b", "c")
 	if status, _ := f.post("", "set", "a"); status != 400 {
@@ -763,6 +764,7 @@ func TestClaudeManualPriority(t *testing.T) {
 }
 
 func TestClaudeManualPriorityIdleTimer(t *testing.T) {
+	requirePrivateState(t)
 	f := claudePriorityFixture(t)
 	f.later(time.Minute)
 	f.body("a", claudeSetup{weekly: 20, weeklyReset: 5 * 24 * time.Hour})
@@ -868,6 +870,7 @@ func TestClaudeFetchRequest(t *testing.T) {
 }
 
 func TestStoredHistoryWithoutProvider(t *testing.T) {
+	requirePrivateState(t)
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)
 	if err != nil {

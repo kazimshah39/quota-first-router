@@ -700,9 +700,12 @@ api-keys:
                 time.sleep(.1)
             raise AssertionError(label + ': ' + repr(last))
 
-        def ready():
-            accounts = status().get('accounts') or {}
-            return len(accounts) == 4 and all(a.get('quota') for a in accounts.values())
+        def ready(expected_interval=None):
+            # A config reload can replace the plugin between status requests.
+            snapshot = status()
+            accounts = snapshot.get('accounts') or {}
+            return (len(accounts) == 4 and all(a.get('quota') for a in accounts.values())
+                    and (expected_interval is None or snapshot.get('poll_interval') == expected_interval))
 
         generation = 0
 
@@ -711,7 +714,7 @@ api-keys:
             generation += 1
             interval = '2m' if generation % 2 else '1m'
             api(BASE + '/config', {'poll_interval': interval}, 'PATCH')
-            wait(lambda: ready() and status()['poll_interval'] == interval + '0s', 'quota refresh')
+            wait(lambda: ready(interval + '0s'), 'quota refresh')
 
         def chat(stream=False):
             raw = api('/v1/chat/completions', {'model': MODEL, 'messages': [{'role':'user','content':'Synthetic chat check'}], 'stream':stream}, management=False)

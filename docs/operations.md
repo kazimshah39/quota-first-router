@@ -44,6 +44,8 @@ Switches compare successive selected accounts per model within one plugin run. `
 
 ## Automatic quota recovery
 
+The first regular Codex quota observation checks host support. If CPA returns HTTP 404 or 405 on `/v8/management/routing/codex-quota`, the router stops sending observations for this connection. Standard quota reads and scheduling continue, but host-assisted recovery is unavailable. After upgrading the host, reload the plugin to check again. Authentication failures and temporary service errors do not disable the endpoint.
+
 Configure the matched standalone CPA's numeric loopback origin in `warmup_cpa_url` and an absolute private directory in `warmup_state_dir`. On Linux/macOS use mode 0700, owned by the service user. Put the existing management bearer key (not its hash) in `cpa-management.key`, mode 0600. Reconfigure after changing the key. These settings are shared with warmup; recovery works with warmup off. If management is unreachable, the scheduler keeps working but no new trial is authorized. Use the default one-minute poll interval: the two observations must be at least 45 seconds apart and less than two minutes apart. Slow polls or a longer configured interval may leave the hold in place.
 
 For a structured Codex account limit, CPA matches the original 300-minute or 10,080-minute window, deadline and exact workspace member. A moved date alone does not count. The same allowance must have room again, and the other reported limits must be usable. Generic throttling, billing, authentication and forced blocks are not refill signals. For example, a healthy five-hour bar does not override an exhausted weekly bar.

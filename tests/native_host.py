@@ -219,8 +219,19 @@ def main():
                     if ready_ids:
                         assert decision.get('auth_id')==actual+'.json' and decision['auth_id'] in ready_ids,decision
                         earliest=min((name for name in accounts if name+'.json' in ready_ids),key=lambda name:accounts[name][1])
-                        # A burst can fill estimated headroom before the next quota poll.
-                        assert decision['reason']==('smart_reset' if actual==earliest else 'smart_capacity'),decision
+                        # The reason compares the winner to the runner-up, not
+                        # necessarily the earliest account. A burst can fill B,
+                        # leaving C to beat A by deadline rather than capacity.
+                        comparison=decision['comparison']
+                        assert comparison['selected']['auth_id']==decision['auth_id'],decision
+                        if decision['reason']=='smart_capacity':
+                            assert comparison['basis']=='capacity',decision
+                        else:
+                            assert decision['reason']=='smart_reset' and comparison['basis']=='deadline',decision
+                            if actual!=earliest:
+                                rival=comparison['alternative']['auth_id']
+                                assert rival in ready_ids and accounts[actual][1]<accounts[rival[:-5]][1],decision
+                                assert earliest+'.json' not in (rival,decision['auth_id']),decision
                     else:
                         assert actual=='a' and decision['reason']=='quota_unknown_delegate' and not decision.get('auth_id'),decision
                     if 'b.json' not in ready_ids:

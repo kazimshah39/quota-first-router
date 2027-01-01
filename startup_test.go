@@ -68,6 +68,7 @@ func (f startupTestFetcher) Fetch(_ context.Context, c credential) (quotaSnapsho
 }
 
 func TestStartupRestrictionRoundTrip(t *testing.T) {
+	requirePrivateState(t)
 	for _, want := range []string{"exhausted", "free_plan_excluded"} {
 		t.Run(want, func(t *testing.T) {
 			dir := t.TempDir()
@@ -141,6 +142,7 @@ func TestStartupRestrictionRoundTrip(t *testing.T) {
 }
 
 func TestStartupRestrictionCredentialChanges(t *testing.T) {
+	requirePrivateState(t)
 	for _, name := range []string{"different member", "rotated token", "different index", "removed", "unreadable", "credential write", "unauthorized"} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -197,6 +199,7 @@ func TestStartupRestrictionCredentialChanges(t *testing.T) {
 }
 
 func TestStartupRestrictionIncompleteRosterGrace(t *testing.T) {
+	requirePrivateState(t)
 	for _, outcome := range []string{"verified", "grace", "expiry", "disabled", "index"} {
 		t.Run(outcome, func(t *testing.T) {
 			c := startupTestCredential("user", "original")
@@ -296,6 +299,7 @@ func TestStartupRestrictionEvidenceAndExpiry(t *testing.T) {
 }
 
 func TestStartupRestrictionPrivateBoundedState(t *testing.T) {
+	requirePrivateState(t)
 	c := startupTestCredential("user", "original")
 	for _, name := range []string{"bad JSON", "positive state", "oversized", "symlink", "too many"} {
 		t.Run(name, func(t *testing.T) {

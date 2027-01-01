@@ -171,6 +171,7 @@ func TestUsageAndReservationLifecycle(t *testing.T) {
 }
 
 func TestPrivatePriorsDoNotAuthorizePredictions(t *testing.T) {
+	requirePrivateState(t)
 	e := smartEngine()
 	dir := t.TempDir()
 	root, err := os.OpenRoot(dir)

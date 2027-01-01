@@ -13,7 +13,7 @@ import (
 )
 
 const pluginID = "quota-first-router"
-const pluginVersion = "0.2.3"
+const pluginVersion = "0.3.0"
 
 // Preview builds set this with -ldflags without changing the release version.
 var buildVersion = pluginVersion

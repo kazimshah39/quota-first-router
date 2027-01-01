@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 )
@@ -50,21 +51,67 @@ func (e *engine) sendRoutingObservation(ctx context.Context, q routingObservatio
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	for {
+		e.resetCPA.routingMu.Lock()
+		if e.resetCPA.routingUnsupported {
+			e.resetCPA.routingMu.Unlock()
+			return routingReply{}, false
+		}
+		if e.resetCPA.routingSupported {
+			e.resetCPA.routingMu.Unlock()
+			r, ok, postErr := e.postRoutingObservation(ctx, q)
+			if errors.Is(postErr, errRoutingUnsupported) {
+				e.resetCPA.routingMu.Lock()
+				e.resetCPA.routingUnsupported = true
+				e.resetCPA.routingMu.Unlock()
+			}
+			return r, ok
+		}
+		if pending := e.resetCPA.routingPending; pending != nil {
+			e.resetCPA.routingMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return routingReply{}, false
+			case <-pending:
+				continue
+			}
+		}
+		pending := make(chan struct{})
+		e.resetCPA.routingPending = pending
+		e.resetCPA.routingMu.Unlock()
+
+		r, ok, postErr := e.postRoutingObservation(ctx, q)
+		unsupported := errors.Is(postErr, errRoutingUnsupported)
+		e.resetCPA.routingMu.Lock()
+		if ok {
+			e.resetCPA.routingSupported = true
+		}
+		if unsupported {
+			e.resetCPA.routingUnsupported = true
+		}
+		e.resetCPA.routingPending = nil
+		close(pending)
+		e.resetCPA.routingMu.Unlock()
+		return r, ok
+	}
+}
+
+func (e *engine) postRoutingObservation(ctx context.Context, q routingObservation) (routingReply, bool, error) {
 	body, err := json.Marshal(q)
 	if err != nil {
-		return routingReply{}, false
+		return routingReply{}, false, nil
 	}
 	// CPA explicitly sends an empty status when clear. A missing or null
 	// status is not confirmation that a sign-in requirement was resolved.
 	r := routingReply{Status: "missing"}
-	if e.resetCPA.request(ctx, http.MethodPost, codexRoutingPath, body, &r) != nil {
-		return routingReply{}, false
+	if err := e.resetCPA.request(ctx, http.MethodPost, codexRoutingPath, body, &r); err != nil {
+		return routingReply{}, false, err
 	}
 	switch r.Status {
 	case "", "sign_in", "cooldown", "checking", "trial_ready", "trial_running", "unavailable":
-		return r, true
+		return r, true, nil
 	default:
-		return routingReply{}, false
+		return routingReply{}, false, nil
 	}
 }
 

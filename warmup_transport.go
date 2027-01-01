@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -24,6 +25,7 @@ const warmupPriorityLimit = 3 * time.Second
 const warmupHTTPMax = 8 * 1024 * 1024
 
 var errWarmupTransport = errors.New("warmup_cpa_unavailable")
+var errRoutingUnsupported = errors.New("routing_observation_unsupported")
 
 type warmupPinnedAccount struct{ name, index string }
 
@@ -31,6 +33,11 @@ type warmupCPA struct {
 	client   *http.Client
 	endpoint string
 	key      string
+
+	routingMu          sync.Mutex
+	routingPending     chan struct{}
+	routingUnsupported bool
+	routingSupported   bool
 }
 
 // Open existing CPA connection settings without starting warmup or opening its ledger.
@@ -89,6 +96,9 @@ func (c *warmupCPA) request(ctx context.Context, method, path string, body []byt
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if method == http.MethodPost && path == codexRoutingPath && (resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed) {
+			return errRoutingUnsupported
+		}
 		return errWarmupTransport
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, warmupHTTPMax+1))

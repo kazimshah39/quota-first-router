@@ -12,6 +12,7 @@ import (
 )
 
 func TestHistoryEarlyRefillContextAndPersistence(t *testing.T) {
+	requirePrivateState(t)
 	now := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
 	root, err := os.OpenRoot(t.TempDir())
 	if err != nil {
