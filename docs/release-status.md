@@ -1,5 +1,11 @@
 # Release status
 
+## v0.3.0 — published, six native targets and official store verified
+
+- [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.3.0) and [release notes](releases/0.3.0.md). This release adds Smart Routing, Claude scheduling, routing history and optional recovery endpoint detection.
+- [Exact-source CI](https://github.com/kazimshah39/quota-first-router/actions/runs/53132986155) passed all six native targets at `79b0cb6`. [Publication](https://github.com/kazimshah39/quota-first-router/actions/runs/53135076808) used that commit. All six public archives and `checksums.txt` matched the verified assets byte for byte.
+- Disposable stock CPA 8.1.0 on Linux amd64 discovered, installed, disabled and reinstalled v0.3.0 through both the default store and the author registry. Both installed libraries matched the public package.
+
 ## v0.2.3 — published, six native targets and official store verified
 
 - [GitHub release](https://github.com/kazimshah39/quota-first-router/releases/tag/v0.2.3) and [release notes](releases/0.2.3.md). The release adds Earliest reset routing, Manual priority, early refill recovery, simplified warmup and a compact tiered monitor with reset countdowns under the bars.
